@@ -4,7 +4,8 @@ dist/
 __pycache__/
 *.pyc
 
-# Local runtime files & logs (keep personal paths/data off GitHub)
+# Local runtime files & logs
+Audit Logs/
 audit_log.csv
 audit_log_old_*.csv
 audit_report.html

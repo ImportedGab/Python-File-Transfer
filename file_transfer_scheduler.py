@@ -1,16 +1,17 @@
 """
-Scheduled File Transfer  (v1.3)
+Scheduled File Transfer  (v1.4)
 ===============================
 Copy or Move files/folders from a source folder to a destination folder,
 either right now or at a scheduled date and time — with optional 7z AES-256
-compression & encryption and a built-in Restore tab.
+compression & encryption, a built-in Restore tab, a Settings tab for a saved
+default password, and weekly Audit Logs folders.
 
 - Transfer methods : Copy or Move (protected 7z AES-256 archive or plain files)
 - Run options      : Run Now, or Schedule (date + time, optionally repeating)
 - Restore          : Decrypt, extract, and verify 7z archives
-- Audit log        : audit_log.csv     - saved in the SAME folder as this program/.exe
-- Audit report     : audit_report.html - formatted, printable report (Audit Log tab > Export Report)
-- Settings         : settings.json     - same folder (remembers folders/options and any pending schedule)
+- Settings         : Saved default Protection password (Windows DPAPI) & Audit Logs info
+- Audit logs       : Audit Logs/<Week Span>/<Mon DD> - audit_log.csv & audit_report.html
+- Settings file    : settings.json - same folder as this program/.exe
 
 Statuses used everywhere (CSV, app, report):
     OK (#70ad3e)   FAILED (#8f3232)   SKIPPED (amber)   STOPPED (grey)
@@ -19,7 +20,7 @@ Note: scheduled jobs only run while the program is open.
 
 Build the .exe (Windows):
     pip install py7zr pyinstaller
-    pyinstaller --onefile --windowed --collect-all py7zr --name FileTransferScheduler file_transfer_scheduler.py
+    pyinstaller --clean --onefile --windowed --collect-all py7zr --name FileTransferScheduler file_transfer_scheduler.py
 """
 
 import base64
@@ -39,7 +40,7 @@ import sys
 import threading
 import time
 import webbrowser
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
@@ -54,7 +55,7 @@ except ImportError:
     HAS_PY7ZR = False
 
 APP_NAME = "Scheduled File Transfer"
-APP_VERSION = "1.3"
+APP_VERSION = "1.4"
 MIN_PASSWORD_LEN = 12
 
 
@@ -66,9 +67,11 @@ def app_dir() -> str:
 
 
 APP_DIR = app_dir()
-LOG_FILE = os.path.join(APP_DIR, "audit_log.csv")
-REPORT_FILE = os.path.join(APP_DIR, "audit_report.html")
+AUDIT_LOGS_DIR = os.path.join(APP_DIR, "Audit Logs")
+LEGACY_LOG_FILE = os.path.join(APP_DIR, "audit_log.csv")
+LEGACY_REPORT_FILE = os.path.join(APP_DIR, "audit_report.html")
 SETTINGS_FILE = os.path.join(APP_DIR, "settings.json")
+ALL_WEEKS_LABEL = "All weeks"
 
 # --------------------------------------------------------------------------- #
 # Vocabulary (kept deliberately small and plain-English; LOG_FIELDS unchanged)
@@ -86,6 +89,8 @@ EV_FOLDERS_REMOVED, EV_FOLDER_FAILED = "Empty folders removed", "Folder not crea
 EV_ARC_CREATED = "Archive created"
 EV_ARC_VERIFIED = "Archive verified"
 EV_ARC_RESTORED = "Archive restored"
+EV_DEF_PW_SAVED = "Default password updated"
+EV_DEF_PW_CLEARED = "Default password cleared"
 
 FILE_EVENTS = (
     EV_COPY, EV_MOVE, EV_FOLDERS_REMOVED, EV_FOLDER_FAILED,
@@ -105,6 +110,15 @@ DEFAULT_STYLE = {"color": "#8a94a3", "text": "#ffffff", "tint": "#f3f5f8", "fg":
 
 # Triggered By
 BY_RUN_NOW, BY_SCHEDULE, BY_PROGRAM, BY_RESTORE = "Run Now", "Schedule", "Program", "Restore"
+
+# Password source choices
+PW_MODE_DEFAULT = "default"
+PW_MODE_CUSTOM = "custom"
+PW_MODE_CHOICES = {
+    "Use default password (from Settings)": PW_MODE_DEFAULT,
+    "Set password for this transfer": PW_MODE_CUSTOM,
+}
+PW_MODE_LABELS = {v: k for k, v in PW_MODE_CHOICES.items()}
 
 CONFLICT_CHOICES = {
     "Skip existing files": "skip",
@@ -196,7 +210,62 @@ def password_strength(pw: str):
 
 
 # --------------------------------------------------------------------------- #
-# Windows DPAPI (CurrentUser) for scheduled-job passwords
+# Weekly Audit Logs folder helpers (7-day inclusive spans)
+# --------------------------------------------------------------------------- #
+def week_span_for(target_date: date, anchor_date: date):
+    """Return (week_start, week_end) for the inclusive 7-day span containing target_date."""
+    week_idx = (target_date - anchor_date).days // 7
+    start = anchor_date + timedelta(days=week_idx * 7)
+    end = start + timedelta(days=6)
+    return start, end
+
+
+def format_week_folder_name(start: date, end: date) -> str:
+    """Format a 7-day inclusive span cleanly across month and year boundaries."""
+    s_mon = start.strftime("%b")
+    e_mon = end.strftime("%b")
+    if start.year == end.year and start.month == end.month:
+        return f"{s_mon} {start.day} - {end.day}, {end.year}"
+    if start.year == end.year:
+        return f"{s_mon} {start.day} - {e_mon} {end.day}, {end.year}"
+    return f"{s_mon} {start.day}, {start.year} - {e_mon} {end.day}, {end.year}"
+
+
+def format_date_prefix(d: date) -> str:
+    return f"{d.strftime('%b')} {d.day}"
+
+
+def parse_week_folder_start(folder_name: str):
+    """Extract the start date from a weekly folder name for chronological sorting."""
+    m = re.match(r"^([A-Za-z]{3})\s+(\d{1,2}),\s+(\d{4})\s*-", folder_name)
+    if m:
+        try:
+            return datetime.strptime(f"{m.group(1)} {m.group(2)} {m.group(3)}", "%b %d %Y").date()
+        except ValueError:
+            pass
+    m = re.match(r"^([A-Za-z]{3})\s+(\d{1,2})\s*-.*,\s*(\d{4})$", folder_name)
+    if m:
+        try:
+            return datetime.strptime(f"{m.group(1)} {m.group(2)} {m.group(3)}", "%b %d %Y").date()
+        except ValueError:
+            pass
+    return None
+
+
+def load_anchor_date_from_settings() -> date:
+    """Read audit_week_anchor from settings.json if present; otherwise anchor to today."""
+    try:
+        with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
+            raw = json.load(f).get("audit_week_anchor")
+        if raw:
+            return datetime.strptime(raw, "%Y-%m-%d").date()
+    except (OSError, ValueError, TypeError):
+        pass
+    return date.today()
+
+
+# --------------------------------------------------------------------------- #
+# Windows DPAPI (CurrentUser) for default & scheduled-job passwords
 # --------------------------------------------------------------------------- #
 def dpapi_available() -> bool:
     return sys.platform.startswith("win")
@@ -275,18 +344,21 @@ def dpapi_decrypt(b64_blob: str):
 
 
 # --------------------------------------------------------------------------- #
-# Audit log
+# Audit log (weekly rolling folders inside Audit Logs/)
 # --------------------------------------------------------------------------- #
 class AuditLog:
-    """Append-only CSV audit log.
-    - Every row is complete: no blank cells (BLANK is used where a column doesn't apply).
-    - Program/schedule rows are filled with the app's current Method/From/To.
-    - If the file is locked (e.g. open in Excel), entries are queued and saved once it's free."""
+    """Append-only CSV audit log stored in 7-day rolling folders under Audit Logs/.
+    - Active week folder: Audit Logs/<Mon D - D, YYYY>/
+    - Active CSV file   : <Mon D> - audit_log.csv  (e.g. 'Dec 19 - audit_log.csv')
+    - Active HTML report: <Mon D> - audit_report.html
+    - Automatically rolls over into a new weekly folder while running.
+    - Queues writes per file path if a CSV is locked (e.g. open in Excel)."""
 
-    def __init__(self, path: str):
-        self.path = path
+    def __init__(self, root_dir: str, anchor_date: date):
+        self.root_dir = root_dir
+        self.anchor_date = anchor_date
         self._lock = threading.Lock()
-        self._pending = []
+        self._pending = []  # list of (target_csv_path, row_dict)
         self.last_error = None
         self._ctx = {"method": "", "source": "", "destination": ""}
         try:
@@ -294,23 +366,74 @@ class AuditLog:
         except Exception:
             self.user = BLANK
         self.computer = platform.node() or BLANK
-        self._archive_old_format()
+
+        self.current_week_label = ""
+        self.current_week_dir = ""
+        self.path = ""
+        self.report_path = ""
+
+        with self._lock:
+            self._ensure_current_week_locked(migrate_legacy=True)
 
     def set_context(self, method: str, source: str, destination: str):
         self._ctx = {"method": method, "source": source, "destination": destination}
 
-    def _archive_old_format(self):
-        """If a log with older columns exists, keep it (renamed) and start a clean one."""
+    def _compute_week_paths(self, for_date: date):
+        w_start, w_end = week_span_for(for_date, self.anchor_date)
+        label = format_week_folder_name(w_start, w_end)
+        prefix = format_date_prefix(w_start)
+        w_dir = os.path.join(self.root_dir, label)
+        csv_path = os.path.join(w_dir, f"{prefix} - audit_log.csv")
+        rep_path = os.path.join(w_dir, f"{prefix} - audit_report.html")
+        return label, w_dir, csv_path, rep_path
+
+    def _ensure_current_week_locked(self, migrate_legacy: bool = False) -> bool:
+        """Ensure today's weekly folder exists; returns True if the active week changed."""
+        label, w_dir, csv_path, rep_path = self._compute_week_paths(date.today())
+        changed = (label != self.current_week_label)
+        if not changed and os.path.isdir(w_dir):
+            return False
+        os.makedirs(w_dir, exist_ok=True)
+        self.current_week_label = label
+        self.current_week_dir = w_dir
+        self.path = csv_path
+        self.report_path = rep_path
+
+        if migrate_legacy:
+            self._migrate_legacy_root_files_locked()
+        self._archive_old_format(self.path)
+        return changed
+
+    def _migrate_legacy_root_files_locked(self):
+        """One-time move of v1.3 root audit_log.csv / audit_report.html into the active weekly folder."""
         try:
-            if os.path.exists(self.path) and os.path.getsize(self.path) > 0:
-                with open(self.path, "r", newline="", encoding="utf-8-sig") as f:
-                    header = next(csv.reader(f), [])
-                if header != LOG_FIELDS:
-                    base, ext = os.path.splitext(self.path)
-                    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-                    os.replace(self.path, f"{base}_old_{stamp}{ext}")
+            if os.path.isfile(LEGACY_LOG_FILE) and not os.path.exists(self.path):
+                shutil.move(LEGACY_LOG_FILE, self.path)
         except OSError:
             pass
+        try:
+            if os.path.isfile(LEGACY_REPORT_FILE) and not os.path.exists(self.report_path):
+                shutil.move(LEGACY_REPORT_FILE, self.report_path)
+        except OSError:
+            pass
+
+    def _archive_old_format(self, csv_path: str):
+        """If a log with older columns exists, keep it (renamed) and start a clean one."""
+        try:
+            if os.path.exists(csv_path) and os.path.getsize(csv_path) > 0:
+                with open(csv_path, "r", newline="", encoding="utf-8-sig") as f:
+                    header = next(csv.reader(f), [])
+                if header != LOG_FIELDS:
+                    base, ext = os.path.splitext(csv_path)
+                    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+                    os.replace(csv_path, f"{base}_old_{stamp}{ext}")
+        except OSError:
+            pass
+
+    def check_rollover(self) -> bool:
+        """Check if today entered a new 7-day week; returns True if rolled over."""
+        with self._lock:
+            return self._ensure_current_week_locked(migrate_legacy=False)
 
     def write(self, what, status=OK, run_id="", trigger=BY_PROGRAM, method="",
               item="", source="", destination="", size="", details=""):
@@ -330,40 +453,173 @@ class AuditLog:
             if not str(row.get(k) or "").strip():
                 row[k] = BLANK
         with self._lock:
-            self._pending.append(row)
+            self._ensure_current_week_locked()
+            self._pending.append((self.path, row))
             self._flush_locked()
 
-    def flush(self):
+    def flush(self) -> bool:
+        """Flush queued writes and check for weekly rollover. Returns True if week rolled over."""
         with self._lock:
+            rolled = self._ensure_current_week_locked()
             self._flush_locked()
+            return rolled
 
     def _flush_locked(self):
         if not self._pending:
             self.last_error = None
             return
-        try:
-            new_file = not os.path.exists(self.path) or os.path.getsize(self.path) == 0
-            with open(self.path, "a", newline="", encoding="utf-8-sig") as f:
-                w = csv.DictWriter(f, fieldnames=LOG_FIELDS)
-                if new_file:
-                    w.writeheader()
-                w.writerows(self._pending)
-            self._pending.clear()
-            self.last_error = None
-        except OSError as e:
-            self.last_error = str(e)  # keep queued; retry on next flush
+        grouped = {}
+        order = []
+        for path, row in self._pending:
+            if path not in grouped:
+                grouped[path] = []
+                order.append(path)
+            grouped[path].append(row)
 
-    def read_all(self):
+        remaining = []
+        last_err = None
+        for path in order:
+            batch = grouped[path]
+            try:
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                new_file = not os.path.exists(path) or os.path.getsize(path) == 0
+                with open(path, "a", newline="", encoding="utf-8-sig") as f:
+                    w = csv.DictWriter(f, fieldnames=LOG_FIELDS)
+                    if new_file:
+                        w.writeheader()
+                    w.writerows(batch)
+            except OSError as e:
+                last_err = str(e)
+                for row in batch:
+                    remaining.append((path, row))
+        self._pending = remaining
+        self.last_error = last_err
+
+    def list_weeks(self):
+        """Return week folder labels sorted newest-first."""
+        with self._lock:
+            self._ensure_current_week_locked()
+            active = self.current_week_label
+        items = []
+        seen = set()
+        if os.path.isdir(self.root_dir):
+            try:
+                for name in os.listdir(self.root_dir):
+                    full = os.path.join(self.root_dir, name)
+                    if not os.path.isdir(full):
+                        continue
+                    seen.add(name)
+                    d = parse_week_folder_start(name)
+                    if d is not None:
+                        sort_key = (1, d.toordinal(), name)
+                    else:
+                        try:
+                            sort_key = (0, int(os.path.getmtime(full)), name)
+                        except OSError:
+                            sort_key = (0, 0, name)
+                    items.append((sort_key, name))
+            except OSError:
+                pass
+        if active and active not in seen:
+            d = parse_week_folder_start(active)
+            items.append(((1, d.toordinal(), active) if d else (0, 0, active), active))
+        items.sort(key=lambda x: x[0], reverse=True)
+        return [name for _, name in items]
+
+    def _csv_files_in_dir(self, folder: str):
+        if not os.path.isdir(folder):
+            return []
+        found = []
+        try:
+            for name in sorted(os.listdir(folder)):
+                low = name.lower()
+                if low.endswith(".csv") and "_old_" not in low:
+                    found.append(os.path.join(folder, name))
+        except OSError:
+            pass
+        return found
+
+    def get_week_dir(self, week_label: str) -> str:
+        if not week_label or week_label == ALL_WEEKS_LABEL:
+            return self.root_dir
+        return os.path.join(self.root_dir, week_label)
+
+    def get_week_csv_path(self, week_label: str) -> str:
+        if not week_label or week_label == ALL_WEEKS_LABEL or week_label == self.current_week_label:
+            return self.path
+        w_dir = os.path.join(self.root_dir, week_label)
+        csvs = self._csv_files_in_dir(w_dir)
+        if csvs:
+            return csvs[0]
+        d = parse_week_folder_start(week_label)
+        prefix = format_date_prefix(d) if d else week_label
+        return os.path.join(w_dir, f"{prefix} - audit_log.csv")
+
+    def get_week_report_path(self, week_label: str) -> str:
+        if not week_label or week_label == ALL_WEEKS_LABEL:
+            return os.path.join(self.root_dir, "audit_report_all.html")
+        if week_label == self.current_week_label:
+            return self.report_path
+        w_dir = os.path.join(self.root_dir, week_label)
+        d = parse_week_folder_start(week_label)
+        prefix = format_date_prefix(d) if d else week_label
+        return os.path.join(w_dir, f"{prefix} - audit_report.html")
+
+    def _read_csv_file(self, path: str):
+        try:
+            with open(path, "r", newline="", encoding="utf-8-sig") as f:
+                return list(csv.DictReader(f))
+        except OSError:
+            return []
+
+    def read_week(self, week_label: str = ""):
+        """Read all rows for a single week folder or ALL_WEEKS_LABEL (chronological)."""
+        if not week_label:
+            week_label = self.current_week_label
         rows = []
         with self._lock:
-            if os.path.exists(self.path):
-                try:
-                    with open(self.path, "r", newline="", encoding="utf-8-sig") as f:
-                        rows = list(csv.DictReader(f))
-                except OSError:
-                    rows = []
-            rows.extend(dict(r) for r in self._pending)
+            if week_label == ALL_WEEKS_LABEL:
+                weeks_old_to_new = list(reversed(self.list_weeks_unlocked()))
+                for w in weeks_old_to_new:
+                    for csv_path in self._csv_files_in_dir(os.path.join(self.root_dir, w)):
+                        rows.extend(self._read_csv_file(csv_path))
+                rows.extend(dict(r) for _, r in self._pending)
+            else:
+                w_dir = os.path.normcase(os.path.abspath(os.path.join(self.root_dir, week_label)))
+                for csv_path in self._csv_files_in_dir(os.path.join(self.root_dir, week_label)):
+                    rows.extend(self._read_csv_file(csv_path))
+                for p, r in self._pending:
+                    if os.path.normcase(os.path.abspath(os.path.dirname(p))) == w_dir:
+                        rows.append(dict(r))
         return rows
+
+    def list_weeks_unlocked(self):
+        active = self.current_week_label
+        items = []
+        seen = set()
+        if os.path.isdir(self.root_dir):
+            try:
+                for name in os.listdir(self.root_dir):
+                    full = os.path.join(self.root_dir, name)
+                    if not os.path.isdir(full):
+                        continue
+                    seen.add(name)
+                    d = parse_week_folder_start(name)
+                    if d is not None:
+                        sort_key = (1, d.toordinal(), name)
+                    else:
+                        try:
+                            sort_key = (0, int(os.path.getmtime(full)), name)
+                        except OSError:
+                            sort_key = (0, 0, name)
+                    items.append((sort_key, name))
+            except OSError:
+                pass
+        if active and active not in seen:
+            d = parse_week_folder_start(active)
+            items.append(((1, d.toordinal(), active) if d else (0, 0, active), active))
+        items.sort(key=lambda x: x[0], reverse=True)
+        return [name for _, name in items]
 
 
 # --------------------------------------------------------------------------- #
@@ -1004,7 +1260,7 @@ def _extract_sha256(details: str) -> str:
     return m.group(1) if m else ""
 
 
-def build_report_html(rows, log_path, user, computer) -> str:
+def build_report_html(rows, log_path, user, computer, week_label="") -> str:
     esc = lambda s: html.escape(str(s if s is not None else ""))
     g = lambda r, k: (r.get(k) or "")
     badge = lambda st: f'<span class="badge {_sk(st)}">{esc(st)}</span>'
@@ -1043,12 +1299,13 @@ def build_report_html(rows, log_path, user, computer) -> str:
         out.append("</table></div>")
         return "".join(out)
 
+    period_txt = f"Period: {esc(week_label)} · " if week_label else ""
     parts = [
         "<!doctype html><html><head><meta charset='utf-8'><title>File Transfer Audit Report</title>"
         f"<style>{REPORT_CSS}</style></head><body><div class='wrap'>",
         "<h1>File Transfer Audit Report</h1>",
-        f"<div class='sub'>Generated {datetime.now().strftime('%b %d, %Y at %I:%M %p')} · "
-        f"by {esc(user)} on {esc(computer)} · Source log: {esc(log_path)}</div>",
+        f"<div class='sub'>{period_txt}Generated {datetime.now().strftime('%b %d, %Y at %I:%M %p')} · "
+        f"by {esc(user)} on {esc(computer)} · Source: {esc(log_path)}</div>",
         "<div class='tiles'>"
         f"<div class='tile'><div class='n'>{len(order)}</div><div class='l'>Transfers run</div></div>"
         f"<div class='tile ok'><div class='n'>{n_ok}</div><div class='l'>Files OK</div></div>"
@@ -1078,7 +1335,7 @@ def build_report_html(rows, log_path, user, computer) -> str:
     # ---- Transfer runs ----
     parts.append("<h2>Transfer runs (newest first)</h2>")
     if not order:
-        parts.append("<div class='muted'>No transfers have been run yet.</div>")
+        parts.append("<div class='muted'>No transfers have been run in this period.</div>")
     for rid in reversed(order):
         rr = runs[rid]
         start = next((r for r in rr if g(r, "What Happened") == EV_START), rr[0])
@@ -1135,7 +1392,7 @@ def build_report_html(rows, log_path, user, computer) -> str:
              "File / Folder", "From", "To", "Size", "Details"])
             + "</div>")
     else:
-        parts.append("<div class='muted'>Nothing recorded yet.</div>")
+        parts.append("<div class='muted'>Nothing recorded in this period.</div>")
 
     # ---- Full table, every column ----
     parts.append("<details class='full'><summary>Full audit table - every column, every entry</summary>"
@@ -1151,18 +1408,20 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title(f"{APP_NAME}  v{APP_VERSION}")
-        self.geometry("1120x820")
-        self.minsize(920, 740)
+        self.geometry("1140x840")
+        self.minsize(940, 760)
 
-        self.log = AuditLog(LOG_FILE)
+        self._audit_week_anchor = load_anchor_date_from_settings()
+        self.log = AuditLog(AUDIT_LOGS_DIR, self._audit_week_anchor)
         self.q = queue.Queue()
         self.cancel = threading.Event()
         self.running = False
         self.restoring = False
-        self.job = None             # frozen job config for the pending schedule (never contains plaintext password)
-        self.next_run = None        # datetime of the next scheduled run
-        self._sched_password = ""   # kept in memory only (persisted via Windows DPAPI only while scheduled)
-        self._missed = None         # (job, when) of a schedule missed while the program was closed
+        self.job = None               # frozen job config for pending schedule (never stores plaintext password)
+        self.next_run = None          # datetime of the next scheduled run
+        self._default_password = ""   # kept in memory; persisted via Windows DPAPI only
+        self._sched_password = ""     # snapshot locked at Schedule time; persisted via Windows DPAPI only
+        self._missed = None           # (job, when) of a schedule missed while the program was closed
         self._row_cache = {}
 
         # Transfer tab vars
@@ -1171,6 +1430,7 @@ class App(tk.Tk):
         self.mode_var = tk.StringVar(value="copy")
         self.conflict_var = tk.StringVar(value="Skip existing files")
         self.protect_var = tk.BooleanVar(value=True)
+        self.pw_mode_var = tk.StringVar(value=PW_MODE_LABELS[PW_MODE_CUSTOM])
         self.level_var = tk.StringVar(value="Normal")
         self.pw_var = tk.StringVar()
         self.pw_confirm_var = tk.StringVar()
@@ -1182,13 +1442,20 @@ class App(tk.Tk):
 
         # Restore tab vars
         self.res_arc_var = tk.StringVar()
+        self.res_use_def_var = tk.BooleanVar(value=False)
         self.res_pw_var = tk.StringVar()
         self.res_show_pw_var = tk.BooleanVar(value=False)
         self.res_out_var = tk.StringVar()
 
         # Audit log tab vars
+        self.week_var = tk.StringVar(value=self.log.current_week_label)
         self.show_var = tk.StringVar(value="All activity")
         self.search_var = tk.StringVar()
+
+        # Settings tab vars
+        self.set_pw_var = tk.StringVar()
+        self.set_pw_confirm_var = tk.StringVar()
+        self.set_show_pw_var = tk.BooleanVar(value=False)
 
         self._build_ui()
         self._set_default_schedule_time()
@@ -1198,18 +1465,30 @@ class App(tk.Tk):
         self._sync_log_context()
         for v in (self.src_var, self.dst_var, self.mode_var):
             v.trace_add("write", self._sync_log_context)
-        for v in (self.protect_var, self.pw_var, self.pw_confirm_var):
+        for v in (self.protect_var, self.pw_mode_var, self.pw_var, self.pw_confirm_var):
             v.trace_add("write", self._update_protection_ui)
-        self._update_protection_ui()
+        for v in (self.set_pw_var, self.set_pw_confirm_var):
+            v.trace_add("write", self._update_settings_pw_ui)
+        self.res_use_def_var.trace_add("write", self._update_restore_pw_ui)
 
-        self.log.write(EV_OPENED, OK, details=f"The program started (version {APP_VERSION}). "
-                                              f"Log files are saved in: {APP_DIR}")
+        self._update_settings_pw_ui()
+        self._update_protection_ui()
+        self._update_restore_pw_ui()
+        self._update_storage_labels()
+
+        # Persist initial audit_week_anchor if this is the first v1.4 launch
+        self._save_settings()
+
+        self.log.write(EV_OPENED, OK,
+                       details=f"The program started (version {APP_VERSION}). "
+                               f"Active audit log: {self.log.path}")
         if self._missed:
             job, when = self._missed
             self.log.write(EV_SCHED_MISSED, FAILED, trigger=BY_SCHEDULE, method=method_label(job.get("mode")),
                            source=job.get("source", ""), destination=job.get("destination", ""),
                            details=f"The program was closed at the scheduled time "
                                    f"({when.strftime(NICE_DT)}), so this transfer did not run.")
+        self._refresh_week_choices(select_current=True)
         self.refresh_log()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(150, self._poll_queue)
@@ -1226,17 +1505,21 @@ class App(tk.Tk):
         style.configure("Treeview.Heading", font=("Segoe UI", 9, "bold"))
         style.configure("Big.TButton", padding=(14, 6))
 
-        nb = ttk.Notebook(self)
-        nb.pack(fill="both", expand=True, padx=8, pady=8)
-        self.tab_transfer = ttk.Frame(nb, padding=10)
-        self.tab_restore = ttk.Frame(nb, padding=10)
-        self.tab_log = ttk.Frame(nb, padding=10)
-        nb.add(self.tab_transfer, text="  Transfer  ")
-        nb.add(self.tab_restore, text="  Restore  ")
-        nb.add(self.tab_log, text="  Audit Log  ")
+        self.nb = ttk.Notebook(self)
+        self.nb.pack(fill="both", expand=True, padx=8, pady=8)
+        self.tab_transfer = ttk.Frame(self.nb, padding=10)
+        self.tab_restore = ttk.Frame(self.nb, padding=10)
+        self.tab_log = ttk.Frame(self.nb, padding=10)
+        self.tab_settings = ttk.Frame(self.nb, padding=10)
+        self.nb.add(self.tab_transfer, text="  Transfer  ")
+        self.nb.add(self.tab_restore, text="  Restore  ")
+        self.nb.add(self.tab_log, text="  Audit Log  ")
+        self.nb.add(self.tab_settings, text="  Settings  ")
+
         self._build_transfer_tab(self.tab_transfer)
         self._build_restore_tab(self.tab_restore)
         self._build_log_tab(self.tab_log)
+        self._build_settings_tab(self.tab_settings)
 
     def _build_transfer_tab(self, p):
         # Folders
@@ -1274,36 +1557,59 @@ class App(tk.Tk):
         ttk.Checkbutton(
             pr_box, text="Compress and encrypt (7z, AES-256, file names hidden)",
             variable=self.protect_var
-        ).grid(row=0, column=0, columnspan=4, sticky="w")
+        ).grid(row=0, column=0, columnspan=5, sticky="w")
 
-        self.pw_lbl = ttk.Label(pr_box, text="Password:")
-        self.pw_lbl.grid(row=1, column=0, sticky="w", pady=(8, 2))
-        self.pw_entry = ttk.Entry(pr_box, textvariable=self.pw_var, show="•", width=28)
-        self.pw_entry.grid(row=1, column=1, sticky="ew", padx=(6, 12), pady=(8, 2))
+        # Row 1: Password source dropdown + Compression level
+        ttk.Label(pr_box, text="Password option:").grid(row=1, column=0, sticky="w", pady=(8, 2))
+        self.pw_mode_cb = ttk.Combobox(
+            pr_box, textvariable=self.pw_mode_var,
+            values=list(PW_MODE_CHOICES), state="readonly", width=34)
+        self.pw_mode_cb.grid(row=1, column=1, sticky="w", padx=(6, 12), pady=(8, 2))
 
-        self.pw_confirm_lbl = ttk.Label(pr_box, text="Confirm password:")
-        self.pw_confirm_lbl.grid(row=1, column=2, sticky="w", pady=(8, 2))
-        self.pw_confirm_entry = ttk.Entry(pr_box, textvariable=self.pw_confirm_var, show="•", width=28)
-        self.pw_confirm_entry.grid(row=1, column=3, sticky="ew", padx=(6, 8), pady=(8, 2))
+        ttk.Label(pr_box, text="Compression level:").grid(row=1, column=2, sticky="w", pady=(8, 2))
+        self.level_cb = ttk.Combobox(
+            pr_box, textvariable=self.level_var,
+            values=list(COMPRESSION_LEVELS), state="readonly", width=14)
+        self.level_cb.grid(row=1, column=3, sticky="w", padx=6, pady=(8, 2))
+
+        # Row 2A: Default password info bar (shown when "Use default password" is selected)
+        self.def_pw_bar = ttk.Frame(pr_box)
+        self.def_pw_bar.grid(row=2, column=0, columnspan=5, sticky="ew", pady=(8, 2))
+        self.def_pw_status_lbl = ttk.Label(self.def_pw_bar, text="")
+        self.def_pw_status_lbl.pack(side="left")
+        self.btn_go_settings = ttk.Button(
+            self.def_pw_bar, text="Open Settings...", command=self._go_to_settings)
+        self.btn_go_settings.pack(side="left", padx=(12, 0))
+
+        # Row 2B: Custom password inputs (shown when "Set password for this transfer" is selected)
+        self.custom_pw_frame = ttk.Frame(pr_box)
+        self.custom_pw_frame.grid(row=3, column=0, columnspan=5, sticky="ew", pady=(6, 2))
+        self.custom_pw_frame.columnconfigure(1, weight=1)
+        self.custom_pw_frame.columnconfigure(3, weight=1)
+
+        ttk.Label(self.custom_pw_frame, text="Password:").grid(row=0, column=0, sticky="w")
+        self.pw_entry = ttk.Entry(self.custom_pw_frame, textvariable=self.pw_var, show="•", width=28)
+        self.pw_entry.grid(row=0, column=1, sticky="ew", padx=(6, 12))
+
+        ttk.Label(self.custom_pw_frame, text="Confirm password:").grid(row=0, column=2, sticky="w")
+        self.pw_confirm_entry = ttk.Entry(
+            self.custom_pw_frame, textvariable=self.pw_confirm_var, show="•", width=28)
+        self.pw_confirm_entry.grid(row=0, column=3, sticky="ew", padx=(6, 8))
 
         self.btn_show_pw = ttk.Checkbutton(
-            pr_box, text="Show", variable=self.show_pw_var, command=self._toggle_pw_visibility)
-        self.btn_show_pw.grid(row=1, column=4, sticky="w", pady=(8, 2))
+            self.custom_pw_frame, text="Show", variable=self.show_pw_var,
+            command=self._toggle_pw_visibility)
+        self.btn_show_pw.grid(row=0, column=4, sticky="w")
 
-        self.level_lbl = ttk.Label(pr_box, text="Compression level:")
-        self.level_lbl.grid(row=2, column=0, sticky="w", pady=(6, 2))
-        self.level_cb = ttk.Combobox(pr_box, textvariable=self.level_var,
-                                     values=list(COMPRESSION_LEVELS), state="readonly", width=14)
-        self.level_cb.grid(row=2, column=1, sticky="w", padx=6, pady=(6, 2))
+        self.pw_hint_label = ttk.Label(self.custom_pw_frame, text="", foreground="#666")
+        self.pw_hint_label.grid(row=1, column=0, columnspan=5, sticky="w", pady=(4, 0))
 
-        self.pw_hint_label = ttk.Label(pr_box, text="", foreground="#666")
-        self.pw_hint_label.grid(row=2, column=2, columnspan=3, sticky="w", padx=6, pady=(6, 2))
-
+        # No recovery warning
         self.pw_warn_label = ttk.Label(
             pr_box,
             text="⚠ No password recovery: if you lose the password, the archive cannot be opened.",
             foreground="#7a4a00")
-        self.pw_warn_label.grid(row=3, column=0, columnspan=5, sticky="w", pady=(4, 0))
+        self.pw_warn_label.grid(row=4, column=0, columnspan=5, sticky="w", pady=(4, 0))
 
         # Run now
         r = ttk.LabelFrame(p, text="Run now", padding=10)
@@ -1348,9 +1654,10 @@ class App(tk.Tk):
         self.status_label.pack(fill="x", pady=(4, 0))
 
         self.warn_label = ttk.Label(p, text="", foreground=STATUS_STYLE[FAILED]["color"],
-                                    wraplength=1000, justify="left")
+                                    wraplength=1040, justify="left")
         self.warn_label.pack(side="bottom", anchor="w")
-        ttk.Label(p, text=f"Audit log: {LOG_FILE}", foreground="#777").pack(side="bottom", anchor="w")
+        self.footer_log_label = ttk.Label(p, text="", foreground="#777")
+        self.footer_log_label.pack(side="bottom", anchor="w")
 
     def _build_restore_tab(self, p):
         box = ttk.LabelFrame(p, text="Restore an encrypted archive (.7z)", padding=12)
@@ -1364,12 +1671,19 @@ class App(tk.Tk):
         ttk.Label(box, text="Password:").grid(row=1, column=0, sticky="w", pady=5)
         self.res_pw_entry = ttk.Entry(box, textvariable=self.res_pw_var, show="•")
         self.res_pw_entry.grid(row=1, column=1, sticky="ew", padx=6)
-        ttk.Checkbutton(box, text="Show", variable=self.res_show_pw_var,
-                        command=self._toggle_res_pw_visibility).grid(row=1, column=2, sticky="w")
+        self.res_show_cb = ttk.Checkbutton(
+            box, text="Show", variable=self.res_show_pw_var,
+            command=self._toggle_res_pw_visibility)
+        self.res_show_cb.grid(row=1, column=2, sticky="w")
 
-        ttk.Label(box, text="Output folder:").grid(row=2, column=0, sticky="w", pady=5)
-        ttk.Entry(box, textvariable=self.res_out_var).grid(row=2, column=1, sticky="ew", padx=6)
-        ttk.Button(box, text="Browse...", command=lambda: self._browse_dir(self.res_out_var)).grid(row=2, column=2)
+        self.res_use_def_cb = ttk.Checkbutton(
+            box, text="Use saved default password (from Settings)",
+            variable=self.res_use_def_var)
+        self.res_use_def_cb.grid(row=2, column=1, sticky="w", padx=6, pady=(0, 4))
+
+        ttk.Label(box, text="Output folder:").grid(row=3, column=0, sticky="w", pady=5)
+        ttk.Entry(box, textvariable=self.res_out_var).grid(row=3, column=1, sticky="ew", padx=6)
+        ttk.Button(box, text="Browse...", command=lambda: self._browse_dir(self.res_out_var)).grid(row=3, column=2)
 
         act = ttk.Frame(p)
         act.pack(fill="x", pady=(12, 0))
@@ -1402,13 +1716,19 @@ class App(tk.Tk):
 
         bar = ttk.Frame(p)
         bar.pack(fill="x", pady=(10, 6))
+        ttk.Label(bar, text="Week:").pack(side="left")
+        self.week_cb = ttk.Combobox(bar, textvariable=self.week_var, state="readonly", width=26)
+        self.week_cb.pack(side="left", padx=(4, 12))
+        self.week_cb.bind("<<ComboboxSelected>>", lambda e: self.refresh_log())
+
         ttk.Label(bar, text="Show:").pack(side="left")
-        cb = ttk.Combobox(bar, textvariable=self.show_var, state="readonly", width=16,
+        cb = ttk.Combobox(bar, textvariable=self.show_var, state="readonly", width=15,
                           values=["All activity", "Run summaries", "File details", "Problems only"])
         cb.pack(side="left", padx=(4, 12))
         cb.bind("<<ComboboxSelected>>", lambda e: self.refresh_log())
+
         ttk.Label(bar, text="Search:").pack(side="left")
-        ent = ttk.Entry(bar, textvariable=self.search_var, width=28)
+        ent = ttk.Entry(bar, textvariable=self.search_var, width=24)
         ent.pack(side="left", padx=(4, 4))
         ent.bind("<KeyRelease>", lambda e: self.refresh_log())
         ttk.Button(bar, text="Clear", width=6,
@@ -1420,7 +1740,7 @@ class App(tk.Tk):
         heads = {"when": "When", "what": "What Happened", "status": "Status", "method": "Method",
                  "by": "Triggered By", "item": "File / Folder", "from": "From", "to": "To",
                  "size": "Size", "details": "Details"}
-        widths = {"when": 150, "what": 140, "status": 80, "method": 65, "by": 90, "item": 200,
+        widths = {"when": 150, "what": 155, "status": 80, "method": 65, "by": 90, "item": 200,
                   "from": 190, "to": 190, "size": 75, "details": 480}
         wrap = ttk.Frame(p)
         wrap.pack(fill="both", expand=True)
@@ -1443,14 +1763,99 @@ class App(tk.Tk):
 
         b = ttk.Frame(p)
         b.pack(fill="x", pady=(8, 0))
-        ttk.Button(b, text="Refresh", command=self.refresh_log).pack(side="left")
+        ttk.Button(b, text="Refresh", command=self._refresh_all_log_views).pack(side="left")
         ttk.Button(b, text="📄  Export Report (HTML)", command=self.export_report).pack(side="left", padx=6)
-        ttk.Button(b, text="Open CSV (Excel)", command=lambda: self._open_path(LOG_FILE)).pack(side="left")
-        ttk.Button(b, text="Open Folder", command=lambda: self._open_path(APP_DIR)).pack(side="left", padx=6)
+        ttk.Button(b, text="Open CSV (Excel)", command=self._open_selected_csv).pack(side="left")
+        ttk.Button(b, text="Open Week Folder", command=self._open_selected_week_folder).pack(side="left", padx=6)
         ttk.Label(b, text="Tip: double-click any row for full details · scroll right for more columns",
                   foreground="#777").pack(side="right")
 
+    def _build_settings_tab(self, p):
+        # Default Protection Password section
+        pw_box = ttk.LabelFrame(p, text="Default Protection Password", padding=12)
+        pw_box.pack(fill="x")
+        pw_box.columnconfigure(1, weight=1)
+
+        self.set_pw_status_lbl = ttk.Label(pw_box, text="", font=("Segoe UI", 9, "bold"))
+        self.set_pw_status_lbl.grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 10))
+
+        ttk.Label(pw_box, text="New default password:").grid(row=1, column=0, sticky="w", pady=4)
+        self.set_pw_entry = ttk.Entry(pw_box, textvariable=self.set_pw_var, show="•", width=36)
+        self.set_pw_entry.grid(row=1, column=1, sticky="ew", padx=8, pady=4)
+        ttk.Checkbutton(
+            pw_box, text="Show", variable=self.set_show_pw_var,
+            command=self._toggle_set_pw_visibility).grid(row=1, column=2, sticky="w")
+
+        ttk.Label(pw_box, text="Confirm password:").grid(row=2, column=0, sticky="w", pady=4)
+        self.set_pw_confirm_entry = ttk.Entry(pw_box, textvariable=self.set_pw_confirm_var, show="•", width=36)
+        self.set_pw_confirm_entry.grid(row=2, column=1, sticky="ew", padx=8, pady=4)
+
+        self.set_pw_hint_lbl = ttk.Label(pw_box, text="", foreground="#666")
+        self.set_pw_hint_lbl.grid(row=3, column=0, columnspan=3, sticky="w", pady=(4, 8))
+
+        btns = ttk.Frame(pw_box)
+        btns.grid(row=4, column=0, columnspan=3, sticky="w")
+        self.btn_save_def_pw = ttk.Button(
+            btns, text="Save Default Password", style="Big.TButton",
+            command=self.save_default_password)
+        self.btn_save_def_pw.pack(side="left")
+        self.btn_clear_def_pw = ttk.Button(
+            btns, text="Clear Default Password", style="Big.TButton",
+            command=self.clear_default_password)
+        self.btn_clear_def_pw.pack(side="left", padx=8)
+
+        storage_note = (
+            "Stored encrypted with Windows DPAPI (readable only by this Windows user on this PC)."
+            if dpapi_available() else
+            "Non-Windows system: stored in memory for this session only (must be re-entered after restart)."
+        )
+        ttk.Label(pw_box, text=storage_note, foreground="#555").grid(
+            row=5, column=0, columnspan=3, sticky="w", pady=(10, 2))
+        ttk.Label(
+            pw_box,
+            text="Scheduled jobs snapshot the password at the time you click Schedule, so updating or clearing "
+                 "the default password later will not break pending schedules.",
+            foreground="#555", wraplength=980, justify="left"
+        ).grid(row=6, column=0, columnspan=3, sticky="w", pady=(2, 2))
+        ttk.Label(
+            pw_box,
+            text="⚠ No password recovery: if you lose your default password, archives encrypted with it cannot be opened.",
+            foreground="#7a4a00"
+        ).grid(row=7, column=0, columnspan=3, sticky="w", pady=(4, 0))
+
+        # Audit Logs storage info section
+        st_box = ttk.LabelFrame(p, text="Audit Logs Storage (Weekly Folders)", padding=12)
+        st_box.pack(fill="x", pady=(14, 0))
+        st_box.columnconfigure(1, weight=1)
+
+        ttk.Label(st_box, text="Audit Logs folder:").grid(row=0, column=0, sticky="w", pady=3)
+        self.st_root_lbl = ttk.Label(st_box, text="", foreground="#1c2430")
+        self.st_root_lbl.grid(row=0, column=1, sticky="w", padx=8, pady=3)
+
+        ttk.Label(st_box, text="Active week folder:").grid(row=1, column=0, sticky="w", pady=3)
+        self.st_week_lbl = ttk.Label(st_box, text="", foreground="#0b5cad")
+        self.st_week_lbl.grid(row=1, column=1, sticky="w", padx=8, pady=3)
+
+        ttk.Label(st_box, text="Active CSV log:").grid(row=2, column=0, sticky="w", pady=3)
+        self.st_csv_lbl = ttk.Label(st_box, text="", foreground="#1c2430")
+        self.st_csv_lbl.grid(row=2, column=1, sticky="w", padx=8, pady=3)
+
+        ttk.Label(st_box, text="Weekly cycle:").grid(row=3, column=0, sticky="w", pady=3)
+        self.st_anchor_lbl = ttk.Label(st_box, text="", foreground="#555")
+        self.st_anchor_lbl.grid(row=3, column=1, sticky="w", padx=8, pady=3)
+
+        st_btns = ttk.Frame(st_box)
+        st_btns.grid(row=4, column=0, columnspan=2, sticky="w", pady=(10, 0))
+        ttk.Button(st_btns, text="Open Audit Logs Folder",
+                   command=lambda: self._open_path(AUDIT_LOGS_DIR)).pack(side="left")
+        ttk.Button(st_btns, text="Open Active Week Folder",
+                   command=lambda: self._open_path(self.log.current_week_dir)).pack(side="left", padx=8)
+
     # ---------------- UI state & helpers ---------------- #
+    def _go_to_settings(self):
+        self.nb.select(self.tab_settings)
+        self.set_pw_entry.focus_set()
+
     def _browse_dir(self, var):
         folder = filedialog.askdirectory(initialdir=var.get() or os.path.expanduser("~"))
         if folder:
@@ -1475,48 +1880,135 @@ class App(tk.Tk):
     def _toggle_res_pw_visibility(self):
         self.res_pw_entry.config(show="" if self.res_show_pw_var.get() else "•")
 
-    def _password_valid(self):
-        """Return (ok, message)."""
+    def _toggle_set_pw_visibility(self):
+        ch = "" if self.set_show_pw_var.get() else "•"
+        self.set_pw_entry.config(show=ch)
+        self.set_pw_confirm_entry.config(show=ch)
+
+    def _selected_pw_mode(self) -> str:
+        return PW_MODE_CHOICES.get(self.pw_mode_var.get(), PW_MODE_CUSTOM)
+
+    def _resolve_transfer_password(self):
+        """Return (password, is_valid, error_message) for the current Transfer tab configuration."""
         if not self.protect_var.get():
-            return True, ""
+            return "", True, ""
         if not HAS_PY7ZR:
-            return False, "py7zr is not installed (run: pip install py7zr)."
+            return "", False, "py7zr is not installed (run: pip install py7zr)."
+        if self._selected_pw_mode() == PW_MODE_DEFAULT:
+            if self._default_password and len(self._default_password) >= MIN_PASSWORD_LEN:
+                return self._default_password, True, ""
+            return "", False, "No default password saved — set one in Settings or choose a transfer password."
         pw = self.pw_var.get()
         confirm = self.pw_confirm_var.get()
         if len(pw) < MIN_PASSWORD_LEN:
-            return False, f"Enter a password of at least {MIN_PASSWORD_LEN} characters."
+            return "", False, f"Enter a password of at least {MIN_PASSWORD_LEN} characters."
         if pw != confirm:
-            return False, "Passwords do not match."
-        return True, ""
+            return "", False, "Passwords do not match."
+        return pw, True, ""
 
     def _update_protection_ui(self, *_):
         protected = self.protect_var.get()
+        pw_mode = self._selected_pw_mode()
+
         if protected:
-            # Hide "If a file already exists" because every protected run writes a unique archive name
             self.conflict_lbl.grid_remove()
             self.conflict_cb.grid_remove()
-            for w in (self.pw_entry, self.pw_confirm_entry, self.btn_show_pw, self.level_cb):
-                w.config(state="readonly" if w is self.level_cb else "normal")
-            hint, color, len_ok = password_strength(self.pw_var.get())
-            if len_ok and self.pw_confirm_var.get() and self.pw_var.get() != self.pw_confirm_var.get():
-                hint, color = "Passwords do not match.", "#8f3232"
-            elif len_ok and not self.pw_confirm_var.get():
-                hint, color = f"{hint} Confirm password to continue.", color
-            self.pw_hint_label.config(text=hint, foreground=color)
+            self.pw_mode_cb.config(state="readonly")
+            self.level_cb.config(state="readonly")
+
+            if pw_mode == PW_MODE_DEFAULT:
+                self.custom_pw_frame.grid_remove()
+                self.def_pw_bar.grid()
+                if self._default_password:
+                    self.def_pw_status_lbl.config(
+                        text="✔ Using saved default password from Settings.",
+                        foreground="#2e6b1e")
+                    self.btn_go_settings.config(text="Manage in Settings")
+                else:
+                    self.def_pw_status_lbl.config(
+                        text="⚠ No default password saved in Settings yet.",
+                        foreground="#8f3232")
+                    self.btn_go_settings.config(text="Set Default Password...")
+            else:
+                self.def_pw_bar.grid_remove()
+                self.custom_pw_frame.grid()
+                for w in (self.pw_entry, self.pw_confirm_entry, self.btn_show_pw):
+                    w.config(state="normal")
+                hint, color, len_ok = password_strength(self.pw_var.get())
+                if len_ok and self.pw_confirm_var.get() and self.pw_var.get() != self.pw_confirm_var.get():
+                    hint, color = "Passwords do not match.", "#8f3232"
+                elif len_ok and not self.pw_confirm_var.get():
+                    hint, color = f"{hint} Confirm password to continue.", color
+                self.pw_hint_label.config(text=hint, foreground=color)
         else:
             self.conflict_lbl.grid()
             self.conflict_cb.grid()
-            for w in (self.pw_entry, self.pw_confirm_entry, self.btn_show_pw, self.level_cb):
+            self.pw_mode_cb.config(state="disabled")
+            self.level_cb.config(state="disabled")
+            self.def_pw_bar.grid_remove()
+            self.custom_pw_frame.grid()
+            for w in (self.pw_entry, self.pw_confirm_entry, self.btn_show_pw):
                 w.config(state="disabled")
             self.pw_hint_label.config(text="Protection is off (plain copy/move).", foreground="#666")
 
-        pw_ok, block_msg = self._password_valid()
+        _, pw_ok, block_msg = self._resolve_transfer_password()
         can_run = (not self.running) and pw_ok
         self.btn_run.config(state="normal" if can_run else "disabled")
         self.btn_sched.config(state="normal" if pw_ok else "disabled")
         self.block_hint.config(text="" if pw_ok else block_msg)
 
+    def _update_settings_pw_ui(self, *_):
+        if self._default_password:
+            how = "encrypted with Windows DPAPI" if dpapi_available() else "session memory only"
+            self.set_pw_status_lbl.config(
+                text=f"✔ Default password is saved ({how}).",
+                foreground="#2e6b1e")
+            self.btn_clear_def_pw.config(state="normal")
+        else:
+            self.set_pw_status_lbl.config(
+                text="No default password is saved.",
+                foreground="#666")
+            self.btn_clear_def_pw.config(state="disabled")
+
+        pw = self.set_pw_var.get()
+        confirm = self.set_pw_confirm_var.get()
+        hint, color, len_ok = password_strength(pw)
+        if len_ok and confirm and pw != confirm:
+            hint, color = "Passwords do not match.", "#8f3232"
+            can_save = False
+        elif len_ok and not confirm:
+            hint, color = f"{hint} Confirm password to save.", color
+            can_save = False
+        else:
+            can_save = len_ok and (pw == confirm)
+        self.set_pw_hint_lbl.config(text=hint, foreground=color)
+        self.btn_save_def_pw.config(state="normal" if can_save else "disabled")
+
+    def _update_restore_pw_ui(self, *_):
+        has_def = bool(self._default_password)
+        if not has_def and self.res_use_def_var.get():
+            self.res_use_def_var.set(False)
+        self.res_use_def_cb.config(state="normal" if has_def else "disabled")
+        if self.res_use_def_var.get() and has_def:
+            self.res_pw_entry.config(state="disabled")
+            self.res_show_cb.config(state="disabled")
+        else:
+            self.res_pw_entry.config(state="normal")
+            self.res_show_cb.config(state="normal")
+
+    def _update_storage_labels(self):
+        self.footer_log_label.config(text=f"Active audit log: {self.log.path}")
+        self.st_root_lbl.config(text=AUDIT_LOGS_DIR)
+        self.st_week_lbl.config(text=self.log.current_week_dir)
+        self.st_csv_lbl.config(text=os.path.basename(self.log.path))
+        self.st_anchor_lbl.config(
+            text=f"Anchored to {self._audit_week_anchor.strftime('%b %d, %Y')} · "
+                 f"7-day inclusive folders (auto-rollover)")
+
     def _open_path(self, path):
+        if not os.path.exists(path):
+            messagebox.showinfo(APP_NAME, f"File or folder does not exist yet:\n{path}")
+            return
         try:
             if sys.platform.startswith("win"):
                 os.startfile(path)  # type: ignore[attr-defined]
@@ -1548,6 +2040,7 @@ class App(tk.Tk):
             "repeat": self.repeat_var.get(),
             "protect": bool(self.protect_var.get()),
             "level": self.level_var.get(),
+            "password_mode": self._selected_pw_mode(),
         }
 
     def _set_busy(self, busy: bool):
@@ -1555,11 +2048,60 @@ class App(tk.Tk):
         self.btn_stop.config(state="normal" if busy else "disabled")
         self._update_protection_ui()
 
-    # ---------------- settings ---------------- #
+    # ---------------- settings actions ---------------- #
+    def save_default_password(self):
+        pw = self.set_pw_var.get()
+        confirm = self.set_pw_confirm_var.get()
+        if len(pw) < MIN_PASSWORD_LEN:
+            messagebox.showerror(APP_NAME, f"Default password must be at least {MIN_PASSWORD_LEN} characters.")
+            return
+        if pw != confirm:
+            messagebox.showerror(APP_NAME, "Passwords do not match.")
+            return
+
+        self._default_password = pw
+        self.set_pw_var.set("")
+        self.set_pw_confirm_var.set("")
+        self.set_show_pw_var.set(False)
+        self._toggle_set_pw_visibility()
+
+        self._save_settings()
+        self.log.write(
+            EV_DEF_PW_SAVED, OK,
+            details="Default Protection password was saved in Settings "
+                    f"({'encrypted with Windows DPAPI' if dpapi_available() else 'session memory only'})."
+        )
+        self._update_settings_pw_ui()
+        self._update_protection_ui()
+        self._update_restore_pw_ui()
+        self.refresh_log()
+        messagebox.showinfo(APP_NAME, "Default Protection password saved.")
+
+    def clear_default_password(self):
+        if not self._default_password:
+            return
+        if not messagebox.askyesno(
+            APP_NAME,
+            "Clear the saved default password?\n\n"
+            "Any already-scheduled transfer keeps its own encrypted snapshot and will still run."
+        ):
+            return
+        self._default_password = ""
+        self._save_settings()
+        self.log.write(EV_DEF_PW_CLEARED, OK,
+                       details="Default Protection password was cleared from Settings.")
+        self._update_settings_pw_ui()
+        self._update_protection_ui()
+        self._update_restore_pw_ui()
+        self.refresh_log()
+
+    # ---------------- settings persistence ---------------- #
     def _save_settings(self):
-        pw_blob = None
+        sched_blob = None
         if self.next_run and self.job and self.job.get("protect") and self._sched_password:
-            pw_blob = dpapi_encrypt(self._sched_password)  # Windows only; None elsewhere
+            sched_blob = dpapi_encrypt(self._sched_password)  # Windows only; None elsewhere
+        def_blob = dpapi_encrypt(self._default_password) if self._default_password else None
+
         data = {
             "source": self.src_var.get(),
             "destination": self.dst_var.get(),
@@ -1567,8 +2109,11 @@ class App(tk.Tk):
             "conflict": self.conflict_var.get(),
             "repeat": self.repeat_var.get(),
             "protect": bool(self.protect_var.get()),
+            "password_mode": self._selected_pw_mode(),
             "level": self.level_var.get(),
-            "password_dpapi": pw_blob,
+            "default_password_dpapi": def_blob,
+            "password_dpapi": sched_blob,
+            "audit_week_anchor": self._audit_week_anchor.strftime("%Y-%m-%d"),
             "job": self.job,
             "next_run": self.next_run.strftime("%Y-%m-%d %H:%M:%S") if self.next_run else None,
         }
@@ -1597,6 +2142,18 @@ class App(tk.Tk):
         if d.get("level") in COMPRESSION_LEVELS:
             self.level_var.set(d["level"])
 
+        # Recover saved default password (Windows DPAPI)
+        def_pw = dpapi_decrypt(d.get("default_password_dpapi") or "")
+        if def_pw:
+            self._default_password = def_pw
+
+        saved_pw_mode = d.get("password_mode")
+        if saved_pw_mode in PW_MODE_LABELS:
+            self.pw_mode_var.set(PW_MODE_LABELS[saved_pw_mode])
+        else:
+            default_choice = PW_MODE_DEFAULT if self._default_password else PW_MODE_CUSTOM
+            self.pw_mode_var.set(PW_MODE_LABELS[default_choice])
+
         job, nr = d.get("job"), d.get("next_run")
         if job and nr:
             try:
@@ -1620,11 +2177,11 @@ class App(tk.Tk):
                          f"(the program was closed).")
         self._update_sched_label()
 
-    # ---------------- actions ---------------- #
+    # ---------------- transfer & schedule actions ---------------- #
     def run_now(self):
         if self.running:
             return
-        pw_ok, pw_err = self._password_valid()
+        pw, pw_ok, pw_err = self._resolve_transfer_password()
         if not pw_ok:
             messagebox.showerror(APP_NAME, pw_err)
             return
@@ -1641,7 +2198,7 @@ class App(tk.Tk):
             if not messagebox.askyesno(APP_NAME, note):
                 return
         self._save_settings()
-        self._start(job, BY_RUN_NOW, self.pw_var.get() if job["protect"] else "")
+        self._start(job, BY_RUN_NOW, pw)
 
     def stop_run(self):
         if self.running:
@@ -1649,7 +2206,7 @@ class App(tk.Tk):
             self.status_label.config(text="Stopping after the current file...")
 
     def schedule(self):
-        pw_ok, pw_err = self._password_valid()
+        pw, pw_ok, pw_err = self._resolve_transfer_password()
         if not pw_ok:
             messagebox.showerror(APP_NAME, pw_err)
             return
@@ -1672,9 +2229,16 @@ class App(tk.Tk):
                 APP_NAME, "This job will MOVE (remove) files from the source folder when it runs.\n\nSchedule it?"):
             return
 
+        # Snapshot the password at Schedule time (encrypted with DPAPI in settings.json)
         self.job, self.next_run = job, when
-        self._sched_password = self.pw_var.get() if job["protect"] else ""
-        prot_note = f" Protected: 7z, AES-256 ({job['level']})." if job["protect"] else " Unprotected."
+        self._sched_password = pw if job["protect"] else ""
+        if job["protect"]:
+            src_note = ("default password snapshot"
+                        if job.get("password_mode") == PW_MODE_DEFAULT
+                        else "custom transfer password")
+            prot_note = f" Protected: 7z, AES-256 ({job['level']}, {src_note})."
+        else:
+            prot_note = " Unprotected."
         self.log.write(EV_SCHED_SET, OK, trigger=BY_SCHEDULE, method=method_label(job["mode"]),
                        source=job["source"], destination=job["destination"],
                        details=f"Will run on {when.strftime(NICE_DT)}. Repeat: {job['repeat']}.{prot_note}")
@@ -1738,7 +2302,7 @@ class App(tk.Tk):
         if self.restoring:
             return
         arc = self.res_arc_var.get().strip()
-        pw = self.res_pw_var.get()
+        pw = self._default_password if self.res_use_def_var.get() else self.res_pw_var.get()
         out_dir = self.res_out_var.get().strip()
         if not arc or not os.path.isfile(arc):
             messagebox.showerror(APP_NAME, "Please choose an existing .7z archive file.")
@@ -1800,14 +2364,22 @@ class App(tk.Tk):
         self.after(150, self._poll_queue)
 
     def _tick(self):
-        """Once a second: retry queued log writes, update warnings, check whether a run is due."""
-        self.log.flush()
+        """Once a second: flush queued logs, handle weekly rollover, and fire due schedules."""
+        prev_week = self.log.current_week_label
+        rolled = self.log.flush()
+        if rolled:
+            self._update_storage_labels()
+            was_on_active = (self.week_var.get() == prev_week)
+            self._refresh_week_choices(select_current=was_on_active)
+            self.refresh_log()
+
         if self.log.last_error:
             self.warn_label.config(
-                text="⚠ The audit log can't be saved right now (is audit_log.csv open in Excel?). "
+                text=f"⚠ The audit log can't be saved right now (is '{os.path.basename(self.log.path)}' open in Excel?). "
                      "Entries are queued and will be saved automatically once the file is closed.")
         else:
             self.warn_label.config(text="")
+
         if self.next_run and self.job:
             now = datetime.now()
             if now >= self.next_run:
@@ -1833,6 +2405,17 @@ class App(tk.Tk):
         self._start(job, BY_SCHEDULE, password=pw)
 
     # ---------------- audit log view ---------------- #
+    def _refresh_week_choices(self, select_current: bool = False):
+        weeks = self.log.list_weeks()
+        choices = weeks + [ALL_WEEKS_LABEL]
+        self.week_cb.config(values=choices)
+        if select_current or self.week_var.get() not in choices:
+            self.week_var.set(self.log.current_week_label)
+
+    def _refresh_all_log_views(self):
+        self._refresh_week_choices(select_current=False)
+        self.refresh_log()
+
     def _row_matches(self, r, mode, q):
         what, status = r.get("What Happened", ""), r.get("Status", "")
         if mode == "Run summaries" and what not in (EV_FINISH, EV_ARC_RESTORED):
@@ -1848,8 +2431,9 @@ class App(tk.Tk):
         return True
 
     def refresh_log(self):
-        rows = self.log.read_all()
-        self._update_summary(rows)
+        selected_week = self.week_var.get() or self.log.current_week_label
+        rows = self.log.read_week(selected_week)
+        self._update_summary(rows, selected_week)
 
         for item in self.tree.get_children():
             self.tree.delete(item)
@@ -1869,17 +2453,18 @@ class App(tk.Tk):
         extra = "  (newest 2,000 shown)" if len(matched) > 2000 else ""
         self.count_label.config(text=f"Showing {len(shown)} of {len(rows)} entries{extra}")
 
-    def _update_summary(self, rows):
+    def _update_summary(self, rows, week_label):
         last = next((r for r in reversed(rows) if r.get("What Happened") == EV_FINISH), None)
         if not last:
-            self.summary_label.config(text="No transfers have been run yet.",
-                                      background="#eef3f9", foreground="#1c2430")
+            self.summary_label.config(
+                text=f"No transfers recorded for {week_label}.",
+                background="#eef3f9", foreground="#1c2430")
             return
         status = last.get("Status", "")
         st = STATUS_STYLE.get(status, DEFAULT_STYLE)
         icon = {OK: "✔", FAILED: "✖", STOPPED: "■", SKIPPED: "⚠"}.get(status, "ℹ")
         self.summary_label.config(
-            text=f"{icon}  Last transfer: {last.get('Date')} {last.get('Time')}  ·  "
+            text=f"{icon}  Last transfer ({week_label}): {last.get('Date')} {last.get('Time')}  ·  "
                  f"{last.get('Method')} via {last.get('Triggered By')}  ·  {status}\n"
                  f"    {last.get('Details')}",
             background=st["color"], foreground=st["text"])
@@ -1911,12 +2496,27 @@ class App(tk.Tk):
         ttk.Button(bb, text="Copy details", command=copy_all).pack(side="left", padx=4)
         ttk.Button(bb, text="Close", command=win.destroy).pack(side="left")
 
+    def _open_selected_csv(self):
+        week = self.week_var.get() or self.log.current_week_label
+        if week == ALL_WEEKS_LABEL:
+            self._open_path(self.log.path)
+        else:
+            self._open_path(self.log.get_week_csv_path(week))
+
+    def _open_selected_week_folder(self):
+        week = self.week_var.get() or self.log.current_week_label
+        self._open_path(self.log.get_week_dir(week))
+
     def export_report(self):
-        rows = self.log.read_all()
+        week = self.week_var.get() or self.log.current_week_label
+        rows = self.log.read_week(week)
+        report_path = self.log.get_week_report_path(week)
+        source_label = AUDIT_LOGS_DIR if week == ALL_WEEKS_LABEL else self.log.get_week_csv_path(week)
         try:
-            with open(REPORT_FILE, "w", encoding="utf-8") as f:
-                f.write(build_report_html(rows, LOG_FILE, self.log.user, self.log.computer))
-            webbrowser.open(Path(REPORT_FILE).as_uri())
+            os.makedirs(os.path.dirname(report_path), exist_ok=True)
+            with open(report_path, "w", encoding="utf-8") as f:
+                f.write(build_report_html(rows, source_label, self.log.user, self.log.computer, week_label=week))
+            webbrowser.open(Path(report_path).as_uri())
         except OSError as e:
             messagebox.showerror(APP_NAME, f"Could not create the report:\n{e}")
 
