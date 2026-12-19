@@ -1,32 +1,28 @@
 """
-Scheduled File Transfer  (v1.4.1)
+Scheduled File Transfer  (v1.4.4)
 =================================
 Copy or Move files/folders from a source folder to a destination folder,
 either right now or at a scheduled date and time — with optional 7z AES-256
 compression & encryption, a built-in Restore tab, a Settings tab for a saved
-default password, weekly Audit Logs folders, and a formatted Excel audit workbook.
+default password, weekly Audit Logs folders, and styled daily + weekly Excel
+audit workbooks.
 
 - Transfer methods : Copy or Move (protected 7z AES-256 archive or plain files)
-- Run options      : Run Now, or Schedule (date + time, optionally repeating)
+- Run options      : Run Now, or Schedule (date + 12-hour time, optionally repeating)
 - Restore          : Decrypt, extract, and verify 7z archives
 - Settings         : Saved default Protection password (Windows DPAPI) & Audit Logs info
-- Audit logs       : Audit Logs/<Week Span>/<Mon DD> - audit_log.csv, .xlsx and audit_report.html
+- Audit logs       : Audit Logs/<Week Span>/<Mon DD> - audit_log.xlsx (daily),
+                     <Week Span> - audit_log.xlsx (weekly), HTML report, and raw_csv/
 - Settings file    : settings.json - same folder as this program/.exe
 
 Statuses used everywhere (CSV, Excel, app, report):
-    OK (#70ad3e)   FAILED (#8f3232)   SKIPPED (amber)   STOPPED (grey)
+    OK (#70ad3e)   FAILED (#8f3232)   SKIPPED (amber)   STOPPED (grey)   — (neutral)
 
 Note: scheduled jobs only run while the program is open.
 
 Build the .exe (Windows):
     pip install py7zr openpyxl pyinstaller
     pyinstaller --clean --onefile --windowed --collect-all py7zr --name FileTransferScheduler file_transfer_scheduler.py
-
-v1.4.1 fixes
-------------
-- NameError: name 'HAS_OPENPYXL' is not defined  (the openpyxl import was inside a transfer function)
-- NameError: name 'build_audit_excel' is not defined  (the Excel code was nested inside run_restore)
-- Restore / Transfer windows no longer get stuck on "Starting restore..." if the Excel step fails
 """
 
 import base64
@@ -60,7 +56,6 @@ except ImportError:
     ExtractCallback = object
     HAS_PY7ZR = False
 
-# openpyxl is imported ONCE, at module level, so every function can see these names.
 try:
     import openpyxl
     from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
@@ -73,7 +68,7 @@ except ImportError:
     HAS_OPENPYXL = False
 
 APP_NAME = "Scheduled File Transfer"
-APP_VERSION = "1.4.1"
+APP_VERSION = "1.4.4"
 MIN_PASSWORD_LEN = 12
 
 
@@ -92,13 +87,13 @@ SETTINGS_FILE = os.path.join(APP_DIR, "settings.json")
 ALL_WEEKS_LABEL = "All weeks"
 
 # --------------------------------------------------------------------------- #
-# Vocabulary (kept deliberately small and plain-English; LOG_FIELDS unchanged)
+# Vocabulary (kept deliberately small and plain-English)
 # --------------------------------------------------------------------------- #
-LOG_FIELDS = ["Date", "Time", "What Happened", "Status", "Method", "Triggered By",
-              "File / Folder", "From", "To", "Size", "Details", "Run #", "User", "Computer"]
+LOG_FIELDS = ["User", "Computer", "Date", "Time", "What Happened", "Status", "Method",
+              "Triggered By", "File / Folder", "From", "To", "Size", "Details", "Run #"]
 BLANK = "—"  # shown where a column does not apply, so no cell is ever empty
 
-# What Happened
+# What Happened (EV_OPENED/EV_CLOSED retained as constants only; no longer logged)
 EV_OPENED, EV_CLOSED = "Program opened", "Program closed"
 EV_SCHED_SET, EV_SCHED_CANCEL, EV_SCHED_MISSED = "Schedule set", "Schedule cancelled", "Schedule missed"
 EV_START, EV_FINISH = "Transfer started", "Transfer finished"
@@ -362,7 +357,7 @@ def dpapi_decrypt(b64_blob: str):
 
 
 # --------------------------------------------------------------------------- #
-# Audit log (weekly rolling folders inside Audit Logs/)
+# Audit log (weekly rolling folders with daily & weekly Excel workbooks)
 # --------------------------------------------------------------------------- #
 class AuditLog:
     """Append-only daily CSV audit logs (stored under raw_csv/) with styled daily & weekly
@@ -379,7 +374,6 @@ class AuditLog:
         self._lock = threading.Lock()
         self._pending = []  # list of (target_csv_path, row_dict)
         self.last_error = None
-        self._ctx = {"method": "", "source": "", "destination": ""}
         try:
             self.user = getpass.getuser()
         except Exception:
@@ -397,7 +391,8 @@ class AuditLog:
             self._ensure_current_period_locked(migrate_legacy=True)
 
     def set_context(self, method: str, source: str, destination: str):
-        self._ctx = {"method": method, "source": source, "destination": destination}
+        """No-op kept for compatibility; non-process events no longer inherit Method/From/To."""
+        pass
 
     def _compute_period_paths(self, for_date: date):
         w_start, w_end = week_span_for(for_date, self.anchor_date)
@@ -428,7 +423,8 @@ class AuditLog:
         self._migrate_week_csvs_locked(w_dir, raw_dir)
         if migrate_legacy:
             self._migrate_legacy_root_files_locked()
-        self._archive_old_format(self.path)
+        for existing_csv in self._csv_files_in_dir(w_dir):
+            self._archive_old_format(existing_csv)
         return changed
 
     def _migrate_week_csvs_locked(self, w_dir: str, raw_dir: str):
@@ -457,15 +453,27 @@ class AuditLog:
             pass
 
     def _archive_old_format(self, csv_path: str):
-        """If a log with older columns exists, keep it (renamed) and start a clean one."""
+        """Reorder existing CSVs in place if only column order changed; otherwise archive old formats."""
         try:
             if os.path.exists(csv_path) and os.path.getsize(csv_path) > 0:
                 with open(csv_path, "r", newline="", encoding="utf-8-sig") as f:
                     header = next(csv.reader(f), [])
-                if header != LOG_FIELDS:
-                    base, ext = os.path.splitext(csv_path)
-                    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-                    os.replace(csv_path, f"{base}_old_{stamp}{ext}")
+                if header == LOG_FIELDS:
+                    return
+                if set(header) == set(LOG_FIELDS) and len(header) == len(LOG_FIELDS):
+                    with open(csv_path, "r", newline="", encoding="utf-8-sig") as f:
+                        rows = list(csv.DictReader(f))
+                    tmp = csv_path + ".tmp"
+                    with open(tmp, "w", newline="", encoding="utf-8-sig") as f:
+                        w = csv.DictWriter(f, fieldnames=LOG_FIELDS)
+                        w.writeheader()
+                        for r in rows:
+                            w.writerow({k: r.get(k, BLANK) or BLANK for k in LOG_FIELDS})
+                    os.replace(tmp, csv_path)
+                    return
+                base, ext = os.path.splitext(csv_path)
+                stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+                os.replace(csv_path, f"{base}_old_{stamp}{ext}")
         except OSError:
             pass
 
@@ -478,15 +486,20 @@ class AuditLog:
               item="", source="", destination="", size="", details=""):
         now = datetime.now()
         row = {
+            "User": self.user,
+            "Computer": self.computer,
             "Date": now.strftime("%Y-%m-%d"),
             "Time": now.strftime("%I:%M:%S %p"),
-            "What Happened": what, "Status": status,
-            "Method": method or self._ctx["method"],
+            "What Happened": what,
+            "Status": status,
+            "Method": method,
             "Triggered By": trigger or BY_PROGRAM,
-            "File / Folder": item, "From": source or self._ctx["source"],
-            "To": destination or self._ctx["destination"],
-            "Size": size, "Details": details, "Run #": run_id,
-            "User": self.user, "Computer": self.computer,
+            "File / Folder": item,
+            "From": source,
+            "To": destination,
+            "Size": size,
+            "Details": details,
+            "Run #": run_id,
         }
         for k in LOG_FIELDS:           # guarantee no empty cells
             if not str(row.get(k) or "").strip():
@@ -589,13 +602,17 @@ class AuditLog:
         return os.path.join(self.root_dir, week_label)
 
     def get_week_csv_path(self, week_label: str) -> str:
-        """Return today's raw CSV for the active week, or the latest daily CSV for a past week."""
-        if not week_label or week_label == ALL_WEEKS_LABEL or week_label == self.current_week_label:
+        """Return today's raw CSV for the active week (if present), or the latest daily CSV for a week."""
+        if not week_label or week_label == ALL_WEEKS_LABEL:
             return self.path
         w_dir = os.path.join(self.root_dir, week_label)
+        if week_label == self.current_week_label and os.path.isfile(self.path):
+            return self.path
         csvs = self._csv_files_in_dir(w_dir)
         if csvs:
             return csvs[-1]
+        if week_label == self.current_week_label:
+            return self.path
         d = parse_week_folder_start(week_label)
         prefix = format_date_prefix(d) if d else week_label
         return os.path.join(w_dir, "raw_csv", f"{prefix} - audit_log.csv")
@@ -634,12 +651,14 @@ class AuditLog:
         return rows
 
     def export_daily_excel(self, csv_path: str = ""):
-        """Generate/refresh a styled daily .xlsx workbook. Returns (ok, path_or_error)."""
+        """Generate/refresh a styled daily .xlsx workbook. Skips creating empty files."""
         if not HAS_OPENPYXL:
             return False, "The openpyxl library is not installed (run: pip install openpyxl)."
         self.flush()
         target_csv = csv_path or self.path
         rows = self.read_day(target_csv)
+        if not rows:
+            return False, "No audit entries recorded for this day yet."
         xlsx_path = self.get_daily_excel_path_for_csv(target_csv)
         ok, err = build_audit_excel(rows, xlsx_path)
         return (True, xlsx_path) if ok else (False, err)
@@ -655,9 +674,12 @@ class AuditLog:
             w_dir = os.path.join(self.root_dir, target_week)
             for csv_path in self._csv_files_in_dir(w_dir):
                 day_rows = self.read_day(csv_path)
-                build_audit_excel(day_rows, self.get_daily_excel_path_for_csv(csv_path))
+                if day_rows:
+                    build_audit_excel(day_rows, self.get_daily_excel_path_for_csv(csv_path))
 
         rows = self.read_week(target_week)
+        if not rows:
+            return False, f"No audit entries recorded for {target_week} yet."
         xlsx_path = self.get_week_excel_path(target_week)
         ok, err = build_audit_excel(rows, xlsx_path)
         return (True, xlsx_path) if ok else (False, err)
@@ -718,6 +740,7 @@ class AuditLog:
             items.append(((1, d.toordinal(), active) if d else (0, 0, active), active))
         items.sort(key=lambda x: x[0], reverse=True)
         return [name for _, name in items]
+
 
 # --------------------------------------------------------------------------- #
 # Transfer & Restore engine
@@ -884,7 +907,8 @@ def _run_protected_transfer(job: dict, trigger: str, log: AuditLog, on_progress,
     result["total"] = len(files)
 
     if len(files) == 0:
-        w(EV_START, OK, details=f"Found 0 files to {verb} (protected 7z, AES-256, {level} compression).")
+        w(EV_START, OK,
+          details=f"Found 0 files to {verb} (protected 7z, AES-256, {level} compression · v{APP_VERSION}).")
         summary = "Nothing to transfer - the source folder has no files."
         w(EV_FINISH, OK, size="0 B", details=summary)
         result.update(status=OK, summary=summary)
@@ -906,7 +930,7 @@ def _run_protected_transfer(job: dict, trigger: str, log: AuditLog, on_progress,
     final_path, part_path, arc_name = unique_archive_paths(dst)
     w(EV_START, OK,
       details=f"Found {n_files(len(files))} to {verb} into encrypted archive '{arc_name}' "
-              f"(7z, AES-256, {level} compression).")
+              f"(7z, AES-256, {level} compression · v{APP_VERSION}).")
 
     filters = [
         {"id": py7zr.FILTER_LZMA2, "preset": COMPRESSION_LEVELS[level]},
@@ -974,6 +998,7 @@ def _run_protected_transfer(job: dict, trigger: str, log: AuditLog, on_progress,
         msg = "No readable files could be added to the archive. Originals were left untouched."
         w(EV_ARC_CREATED, FAILED, arc_name, BLANK, msg)
         w(EV_FINISH, FAILED, size="0 B", details=msg)
+        result["failed"] += 1
         result.update(status=FAILED, summary=msg)
         return result
 
@@ -1106,8 +1131,9 @@ def _run_plain_transfer(job: dict, trigger: str, log: AuditLog, on_progress, can
             files.append(name if rel_root == "." else os.path.join(rel_root, name))
     result["total"] = len(files)
 
-    w(EV_START, OK, details=f"Found {n_files(len(files))} to {verb}. "
-                            f"If a file already exists: {CONFLICT_WORDS.get(conflict, conflict)}.")
+    w(EV_START, OK,
+      details=f"Found {n_files(len(files))} to {verb}. "
+              f"If a file already exists: {CONFLICT_WORDS.get(conflict, conflict)} (v{APP_VERSION}).")
 
     for rel in dirs:
         if rel == ".":
@@ -1300,7 +1326,6 @@ def run_restore(archive_path: str, password: str, output_dir: str, log: AuditLog
 
 # --------------------------------------------------------------------------- #
 # Excel (.xlsx) formatted audit workbook
-# (module level, so AuditLog.export_excel() and the GUI can always find it)
 # --------------------------------------------------------------------------- #
 EXCEL_ROW_STYLE = {
     OK:      {"fill": "EEF6E7", "fg": "1C2430", "status_fg": "14290A"},
@@ -1314,7 +1339,7 @@ EXCEL_WRAP_COLS = {"File / Folder", "From", "To", "Details"}
 def build_audit_excel(rows, xlsx_path: str):
     """Build a styled, auto-filtered, newest-first Excel audit workbook atomically.
     Returns (ok, error_message)."""
-    if not HAS_OPENPYXL:
+    if not HAS_OPENPYXL or openpyxl is None or get_column_letter is None:
         return False, "The openpyxl library is not installed (run: pip install openpyxl)."
 
     wb = openpyxl.Workbook()
@@ -1327,7 +1352,7 @@ def build_audit_excel(rows, xlsx_path: str):
     header_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
     header_align = Alignment(horizontal="center", vertical="center")
 
-    # Row 1: styled uppercase headers
+    # Row 1: styled uppercase headers (USER and COMPUTER first)
     ws.append([col.upper() for col in LOG_FIELDS])
     ws.row_dimensions[1].height = 26
     for col_idx in range(1, len(LOG_FIELDS) + 1):
@@ -1337,7 +1362,7 @@ def build_audit_excel(rows, xlsx_path: str):
         cell.alignment = header_align
         cell.border = border
 
-    # Newest first, each row coloured by Status
+    # Newest first, each row coloured by Status (neutral white if Status is '—')
     fill_cache = {k: PatternFill(start_color=v["fill"], end_color=v["fill"], fill_type="solid")
                   for k, v in EXCEL_ROW_STYLE.items()}
     font_cache = {k: Font(name="Calibri", size=10, color=v["fg"])
@@ -1461,7 +1486,7 @@ def _extract_sha256(details: str) -> str:
 def build_report_html(rows, log_path, user, computer, week_label="") -> str:
     esc = lambda s: html.escape(str(s if s is not None else ""))
     g = lambda r, k: (r.get(k) or "")
-    badge = lambda st: f'<span class="badge {_sk(st)}">{esc(st)}</span>'
+    badge = lambda st: esc(BLANK) if st in ("", BLANK) else f'<span class="badge {_sk(st)}">{esc(st)}</span>'
     rowcls = lambda st: f' class="r-{_sk(st)}"' if _sk(st) in ("failed", "skipped", "stopped") else ""
 
     runs, order = {}, []
@@ -1485,7 +1510,8 @@ def build_report_html(rows, log_path, user, computer, week_label="") -> str:
     n_skip = sum(1 for r in file_rows if g(r, "Status") == SKIPPED)
     n_fail = sum(1 for r in file_rows if g(r, "Status") == FAILED)
 
-    def table(items, cols, nowrap=("Date", "Time", "Status", "Size", "Method", "Triggered By", "Run #")):
+    def table(items, cols,
+              nowrap=("User", "Computer", "Date", "Time", "Status", "Size", "Method", "Triggered By", "Run #")):
         out = ['<div class="tablewrap"><table><tr>' + "".join(f"<th>{esc(c)}</th>" for c in cols) + "</tr>"]
         for r in items:
             tds = []
@@ -1503,7 +1529,7 @@ def build_report_html(rows, log_path, user, computer, week_label="") -> str:
         f"<style>{REPORT_CSS}</style></head><body><div class='wrap'>",
         "<h1>File Transfer Audit Report</h1>",
         f"<div class='sub'>{period_txt}Generated {datetime.now().strftime('%b %d, %Y at %I:%M %p')} · "
-        f"by {esc(user)} on {esc(computer)} · Source: {esc(log_path)}</div>",
+        f"App v{esc(APP_VERSION)} · by {esc(user)} on {esc(computer)} · Source: {esc(log_path)}</div>",
         "<div class='tiles'>"
         f"<div class='tile'><div class='n'>{len(order)}</div><div class='l'>Transfers run</div></div>"
         f"<div class='tile ok'><div class='n'>{n_ok}</div><div class='l'>Files OK</div></div>"
@@ -1524,7 +1550,8 @@ def build_report_html(rows, log_path, user, computer, week_label="") -> str:
         shown = list(reversed(attention))[:300]
         parts.append(f"<div class='alert bad'>✖ {len(attention)} item(s) failed</div>"
                      "<div class='card' style='margin-top:10px'>"
-                     + table(shown, ["Date", "Time", "What Happened", "File / Folder", "From", "To", "Details"])
+                     + table(shown, ["User", "Computer", "Date", "Time", "What Happened",
+                                     "File / Folder", "From", "To", "Details"])
                      + "</div>")
         if len(attention) > len(shown):
             parts.append(f"<div class='muted'>…and {len(attention) - len(shown)} older items. "
@@ -1569,6 +1596,8 @@ def build_report_html(rows, log_path, user, computer, week_label="") -> str:
             f"<span class='pill'>via {esc(g(start, 'Triggered By'))}</span>{enc_pill}</div>"
             f"<div class='sumline'>{esc(summary)}</div></summary>"
             "<div class='meta'>"
+            f"<div><b>User</b><span>{esc(g(first, 'User'))}</span></div>"
+            f"<div><b>Computer</b><span>{esc(g(first, 'Computer'))}</span></div>"
             f"<div><b>Method</b><span>{esc(g(start, 'Method'))}</span></div>"
             f"<div><b>Triggered by</b><span>{esc(g(start, 'Triggered By'))}</span></div>"
             f"<div><b>From (source)</b><span>{esc(g(start, 'From'))}</span></div>"
@@ -1581,13 +1610,13 @@ def build_report_html(rows, log_path, user, computer, week_label="") -> str:
                if items else "<div class='meta muted'>No file activity in this run.</div>")
             + "</details>")
 
-    # ---- Program, restore & schedule activity ----
-    parts.append("<h2>Program, restore &amp; schedule activity (newest first)</h2>")
+    # ---- Restore, schedule & settings activity ----
+    parts.append("<h2>Restore, schedule &amp; settings activity (newest first)</h2>")
     if other:
         parts.append("<div class='card'>" + table(
             list(reversed(other)),
-            ["Date", "Time", "What Happened", "Status", "Method", "Triggered By",
-             "File / Folder", "From", "To", "Size", "Details"])
+            ["User", "Computer", "Date", "Time", "What Happened", "Status", "Method",
+             "Triggered By", "File / Folder", "From", "To", "Size", "Details"])
             + "</div>")
     else:
         parts.append("<div class='muted'>Nothing recorded in this period.</div>")
@@ -1661,9 +1690,6 @@ class App(tk.Tk):
         self._load_settings()
 
         # Wire live UI state updates
-        self._sync_log_context()
-        for v in (self.src_var, self.dst_var, self.mode_var):
-            v.trace_add("write", self._sync_log_context)
         for v in (self.protect_var, self.pw_mode_var, self.pw_var, self.pw_confirm_var):
             v.trace_add("write", self._update_protection_ui)
         for v in (self.set_pw_var, self.set_pw_confirm_var):
@@ -1678,21 +1704,21 @@ class App(tk.Tk):
         # Persist initial audit_week_anchor if this is the first launch
         self._save_settings()
 
-        self.log.write(EV_OPENED, OK,
-                        details=f"The program started (version {APP_VERSION}). "
-                            f"Active audit log: {self.log.path}")
         if self._missed:
             job, when = self._missed
             self.log.write(EV_SCHED_MISSED, FAILED, trigger=BY_SCHEDULE, method=method_label(job.get("mode")),
-                            source=job.get("source", ""), destination=job.get("destination", ""),
-                            details=f"The program was closed at the scheduled time "
-                                f"({when.strftime(NICE_DT)}), so this transfer did not run.")
+                           source=job.get("source", ""), destination=job.get("destination", ""),
+                           details=f"The program was closed at the scheduled time "
+                                   f"({when.strftime(NICE_DT)}), so this transfer did not run.")
         self._refresh_week_choices(select_current=True)
         self.refresh_log()
+
+        # Sync existing daily + weekly .xlsx files in background (skips creating empty files)
         threading.Thread(
             target=lambda: self._refresh_excel_quietly(include_all_days=True),
             daemon=True,
         ).start()
+
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(150, self._poll_queue)
         self.after(1000, self._tick)
@@ -1824,7 +1850,7 @@ class App(tk.Tk):
         self.block_hint = ttk.Label(r, text="", foreground="#8f3232")
         self.block_hint.pack(side="left", padx=12)
 
-        # Schedule
+        # Schedule (stacked Date / 12-hour Time / Repeat)
         s = ttk.LabelFrame(p, text="Schedule", padding=10)
         s.pack(fill="x", pady=(8, 0))
         s.columnconfigure(1, weight=1)
@@ -1950,12 +1976,13 @@ class App(tk.Tk):
         self.count_label = ttk.Label(bar, text="", foreground="#777")
         self.count_label.pack(side="right")
 
-        cols = ("when", "what", "status", "method", "by", "item", "from", "to", "size", "details")
-        heads = {"when": "When", "what": "What Happened", "status": "Status", "method": "Method",
-                 "by": "Triggered By", "item": "File / Folder", "from": "From", "to": "To",
+        cols = ("user", "computer", "when", "what", "status", "method", "by", "item", "from", "to", "size", "details")
+        heads = {"user": "User", "computer": "Computer", "when": "When", "what": "What Happened",
+                 "status": "Status", "method": "Method", "by": "Triggered By",
+                 "item": "File / Folder", "from": "From", "to": "To",
                  "size": "Size", "details": "Details"}
-        widths = {"when": 150, "what": 155, "status": 80, "method": 65, "by": 90, "item": 200,
-                  "from": 190, "to": 190, "size": 75, "details": 480}
+        widths = {"user": 110, "computer": 110, "when": 150, "what": 155, "status": 80, "method": 65,
+                  "by": 90, "item": 200, "from": 190, "to": 190, "size": 75, "details": 480}
         wrap = ttk.Frame(p)
         wrap.pack(fill="both", expand=True)
         self.tree = ttk.Treeview(wrap, columns=cols, show="headings", selectmode="browse")
@@ -1984,7 +2011,7 @@ class App(tk.Tk):
         ttk.Button(b, text="Raw CSV", command=self._open_selected_csv).pack(side="left")
         ttk.Button(b, text="Week Folder", command=self._open_selected_week_folder).pack(side="left", padx=6)
         ttk.Label(b, text="Tip: double-click any row for full details",
-                    foreground="#777").pack(side="right")
+                  foreground="#777").pack(side="right")
 
     def _build_settings_tab(self, p):
         # Default Protection Password section
@@ -2052,7 +2079,7 @@ class App(tk.Tk):
         self.st_week_lbl = ttk.Label(st_box, text="", foreground="#0b5cad")
         self.st_week_lbl.grid(row=1, column=1, sticky="w", padx=8, pady=3)
 
-        ttk.Label(st_box, text="Active CSV log:").grid(row=2, column=0, sticky="w", pady=3)
+        ttk.Label(st_box, text="Active daily log:").grid(row=2, column=0, sticky="w", pady=3)
         self.st_csv_lbl = ttk.Label(st_box, text="", foreground="#1c2430")
         self.st_csv_lbl.grid(row=2, column=1, sticky="w", padx=8, pady=3)
 
@@ -2220,7 +2247,7 @@ class App(tk.Tk):
             text=f"{os.path.basename(self.log.daily_excel_path)}  (raw: raw_csv\\{os.path.basename(self.log.path)})")
         self.st_anchor_lbl.config(
             text=f"Anchored to {self._audit_week_anchor.strftime('%b %d, %Y')} · "
-                    f"7-day inclusive folders (auto-rollover)")
+                 f"7-day inclusive folders (auto-rollover)")
 
     def _open_path(self, path):
         if not os.path.exists(path):
@@ -2243,11 +2270,6 @@ class App(tk.Tk):
         self.min_var.set(f"{t.minute:02d}")
         self.ampm_var.set("PM" if t.hour >= 12 else "AM")
 
-    def _sync_log_context(self, *_):
-        s, d = self.src_var.get().strip(), self.dst_var.get().strip()
-        self.log.set_context(method_label(self.mode_var.get()),
-                             os.path.normpath(s) if s else "", os.path.normpath(d) if d else "")
-
     def _current_job(self):
         s, d = self.src_var.get().strip(), self.dst_var.get().strip()
         return {
@@ -2265,6 +2287,24 @@ class App(tk.Tk):
         self.running = busy
         self.btn_stop.config(state="normal" if busy else "disabled")
         self._update_protection_ui()
+
+    def _refresh_excel_quietly(self, include_all_days: bool = False, week_label: str = ""):
+        """Keep daily and weekly .xlsx workbooks synced without blocking UI or creating empty files."""
+        try:
+            target_week = week_label or self.log.current_week_label
+            if include_all_days:
+                self.log.export_excel(target_week, include_daily=True)
+            else:
+                self.log.export_daily_excel()
+                self.log.export_excel(target_week, include_daily=False)
+        except Exception:
+            pass
+
+    def _trigger_excel_sync_async(self, week_label: str = ""):
+        threading.Thread(
+            target=lambda: self._refresh_excel_quietly(include_all_days=False, week_label=week_label),
+            daemon=True,
+        ).start()
 
     # ---------------- settings actions ---------------- #
     def save_default_password(self):
@@ -2285,10 +2325,11 @@ class App(tk.Tk):
 
         self._save_settings()
         self.log.write(
-            EV_DEF_PW_SAVED, OK,
+            EV_DEF_PW_SAVED, status=BLANK,
             details="Default Protection password was saved in Settings "
                     f"({'encrypted with Windows DPAPI' if dpapi_available() else 'session memory only'})."
         )
+        self._trigger_excel_sync_async()
         self._update_settings_pw_ui()
         self._update_protection_ui()
         self._update_restore_pw_ui()
@@ -2306,8 +2347,9 @@ class App(tk.Tk):
             return
         self._default_password = ""
         self._save_settings()
-        self.log.write(EV_DEF_PW_CLEARED, OK,
+        self.log.write(EV_DEF_PW_CLEARED, status=BLANK,
                        details="Default Protection password was cleared from Settings.")
+        self._trigger_excel_sync_async()
         self._update_settings_pw_ui()
         self._update_protection_ui()
         self._update_restore_pw_ui()
@@ -2468,6 +2510,7 @@ class App(tk.Tk):
         self.log.write(EV_SCHED_SET, OK, trigger=BY_SCHEDULE, method=method_label(job["mode"]),
                        source=job["source"], destination=job["destination"],
                        details=f"Will run on {when.strftime(NICE_DT)}. Repeat: {job['repeat']}.{prot_note}")
+        self._trigger_excel_sync_async()
         self._save_settings()
         self._update_sched_label()
         self.refresh_log()
@@ -2481,6 +2524,7 @@ class App(tk.Tk):
                        source=j.get("source", ""), destination=j.get("destination", ""),
                        details=f"The transfer that was set for {self.next_run.strftime(NICE_DT)} "
                                f"was cancelled by the user.")
+        self._trigger_excel_sync_async()
         self.job, self.next_run, self._sched_password = None, None, ""
         self._save_settings()
         self._update_sched_label()
@@ -2511,18 +2555,8 @@ class App(tk.Tk):
         self.status_label.config(text=f"Transfer started ({trigger})...")
         threading.Thread(target=self._worker, args=(job, trigger, password), daemon=True).start()
 
-    def _refresh_excel_quietly(self, include_all_days: bool = False):
-        """Keep today's daily .xlsx and the week's .xlsx up to date without ever blocking transfers."""
-        try:
-            if include_all_days:
-                self.log.export_excel(self.log.current_week_label, include_daily=True)
-            else:
-                self.log.export_daily_excel()
-                self.log.export_excel(self.log.current_week_label, include_daily=False)
-        except Exception:
-            pass
-
     def _worker(self, job, trigger, password):
+        start_week = self.log.current_week_label
         try:
             result = run_transfer(job, trigger, self.log,
                                   lambda d, t, n: self.q.put(("progress", d, t, n)),
@@ -2532,9 +2566,9 @@ class App(tk.Tk):
                            source=job.get("source", ""), destination=job.get("destination", ""),
                            details=f"The transfer stopped because of an error. {explain_error(e)}")
             result = {"status": FAILED, "summary": explain_error(e)}
-        # Always tell the window we're finished FIRST, so it can never get stuck on "running".
+        # Always notify the UI first so a locked Excel file can never stall the window
         self.q.put(("done", trigger, result))
-        self._refresh_excel_quietly()
+        self._refresh_excel_quietly(include_all_days=(self.log.current_week_label != start_week))
 
     # ---------------- restore ---------------- #
     def start_restore(self):
@@ -2565,7 +2599,7 @@ class App(tk.Tk):
                                  lambda d, t, n: self.q.put(("res_progress", d, t, n)))
         except Exception as e:
             result = {"status": FAILED, "summary": f"Could not restore the archive. {explain_error(e)}"}
-        # Always tell the window we're finished FIRST, so it can never get stuck on "Starting restore...".
+        # Always notify the UI first so Restore never gets stuck
         self.q.put(("res_done", result))
         self._refresh_excel_quietly()
 
@@ -2608,7 +2642,7 @@ class App(tk.Tk):
         self.after(150, self._poll_queue)
 
     def _tick(self):
-        """Once a second: flush queued logs, handle weekly rollover, and fire due schedules."""
+        """Once a second: flush queued logs, handle daily/weekly rollover, and fire due schedules."""
         prev_week = self.log.current_week_label
         rolled = self.log.flush()
         if rolled:
@@ -2691,9 +2725,19 @@ class App(tk.Tk):
             iid = str(i)
             self._row_cache[iid] = r
             self.tree.insert("", "end", iid=iid, tags=(status,) if status in STATUS_STYLE else (), values=(
-                f"{r.get('Date', '')}  {r.get('Time', '')}", r.get("What Happened", ""), status,
-                r.get("Method", ""), r.get("Triggered By", ""), r.get("File / Folder", ""),
-                r.get("From", ""), r.get("To", ""), r.get("Size", ""), r.get("Details", "")))
+                r.get("User", BLANK) or BLANK,
+                r.get("Computer", BLANK) or BLANK,
+                f"{r.get('Date', '')}  {r.get('Time', '')}",
+                r.get("What Happened", ""),
+                status,
+                r.get("Method", ""),
+                r.get("Triggered By", ""),
+                r.get("File / Folder", ""),
+                r.get("From", ""),
+                r.get("To", ""),
+                r.get("Size", ""),
+                r.get("Details", ""),
+            ))
         extra = "  (newest 2,000 shown)" if len(matched) > 2000 else ""
         self.count_label.config(text=f"Showing {len(shown)} of {len(rows)} entries{extra}")
 
@@ -2748,7 +2792,7 @@ class App(tk.Tk):
             messagebox.showerror(APP_NAME, f"Could not create the Excel workbook.\n\n{explain_error(e)}")
             return
         if not ok:
-            messagebox.showwarning(APP_NAME, res)
+            messagebox.showinfo(APP_NAME, res)
             return
         self._open_path(res)
 
@@ -2761,7 +2805,7 @@ class App(tk.Tk):
             messagebox.showerror(APP_NAME, f"Could not create the daily Excel workbook.\n\n{explain_error(e)}")
             return
         if not ok:
-            messagebox.showwarning(APP_NAME, res)
+            messagebox.showinfo(APP_NAME, res)
             return
         self._open_path(res)
 
@@ -2801,8 +2845,7 @@ class App(tk.Tk):
                 APP_NAME, "A transfer is scheduled, but it only runs while this program is open.\n\nExit anyway?"):
             return
         self._save_settings()
-        self.log.write(EV_CLOSED, OK, details="The program was closed by the user.")
-        self._refresh_excel_quietly()
+        self.log.flush()
         self.destroy()
 
 
