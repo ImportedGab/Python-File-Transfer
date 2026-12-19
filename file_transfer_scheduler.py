@@ -1,26 +1,32 @@
 """
-Scheduled File Transfer  (v1.4)
-===============================
+Scheduled File Transfer  (v1.4.1)
+=================================
 Copy or Move files/folders from a source folder to a destination folder,
 either right now or at a scheduled date and time — with optional 7z AES-256
 compression & encryption, a built-in Restore tab, a Settings tab for a saved
-default password, and weekly Audit Logs folders.
+default password, weekly Audit Logs folders, and a formatted Excel audit workbook.
 
 - Transfer methods : Copy or Move (protected 7z AES-256 archive or plain files)
 - Run options      : Run Now, or Schedule (date + time, optionally repeating)
 - Restore          : Decrypt, extract, and verify 7z archives
 - Settings         : Saved default Protection password (Windows DPAPI) & Audit Logs info
-- Audit logs       : Audit Logs/<Week Span>/<Mon DD> - audit_log.csv & audit_report.html
+- Audit logs       : Audit Logs/<Week Span>/<Mon DD> - audit_log.csv, .xlsx and audit_report.html
 - Settings file    : settings.json - same folder as this program/.exe
 
-Statuses used everywhere (CSV, app, report):
+Statuses used everywhere (CSV, Excel, app, report):
     OK (#70ad3e)   FAILED (#8f3232)   SKIPPED (amber)   STOPPED (grey)
 
 Note: scheduled jobs only run while the program is open.
 
 Build the .exe (Windows):
-    pip install py7zr pyinstaller
+    pip install py7zr openpyxl pyinstaller
     pyinstaller --clean --onefile --windowed --collect-all py7zr --name FileTransferScheduler file_transfer_scheduler.py
+
+v1.4.1 fixes
+------------
+- NameError: name 'HAS_OPENPYXL' is not defined  (the openpyxl import was inside a transfer function)
+- NameError: name 'build_audit_excel' is not defined  (the Excel code was nested inside run_restore)
+- Restore / Transfer windows no longer get stuck on "Starting restore..." if the Excel step fails
 """
 
 import base64
@@ -54,8 +60,20 @@ except ImportError:
     ExtractCallback = object
     HAS_PY7ZR = False
 
+# openpyxl is imported ONCE, at module level, so every function can see these names.
+try:
+    import openpyxl
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+    from openpyxl.utils import get_column_letter
+    HAS_OPENPYXL = True
+except ImportError:
+    openpyxl = None
+    Alignment = Border = Font = PatternFill = Side = None
+    get_column_letter = None
+    HAS_OPENPYXL = False
+
 APP_NAME = "Scheduled File Transfer"
-APP_VERSION = "1.4"
+APP_VERSION = "1.4.1"
 MIN_PASSWORD_LEN = 12
 
 
@@ -351,6 +369,7 @@ class AuditLog:
     - Active week folder: Audit Logs/<Mon D - D, YYYY>/
     - Daily CSV file    : <Mon D> - audit_log.csv  (e.g. 'Dec 19 - audit_log.csv', 'Dec 20 - audit_log.csv')
     - Weekly HTML report: <Mon D - D, YYYY> - audit_report.html
+    - Weekly Excel file : <Mon D - D, YYYY> - audit_log.xlsx
     - Automatically rolls over at midnight (new daily CSV) and every 7 days (new week folder).
     - Queues writes per file path if a CSV is locked (e.g. open in Excel)."""
 
@@ -565,6 +584,23 @@ class AuditLog:
             return self.report_path
         w_dir = os.path.join(self.root_dir, week_label)
         return os.path.join(w_dir, f"{week_label} - audit_report.html")
+
+    def get_week_excel_path(self, week_label: str) -> str:
+        if not week_label or week_label == ALL_WEEKS_LABEL:
+            return os.path.join(self.root_dir, "audit_log_all.xlsx")
+        w_dir = os.path.join(self.root_dir, week_label)
+        return os.path.join(w_dir, f"{week_label} - audit_log.xlsx")
+
+    def export_excel(self, week_label: str = ""):
+        """Generate/refresh the styled .xlsx audit workbook. Returns (ok, path_or_error)."""
+        if not HAS_OPENPYXL:
+            return False, "The openpyxl library is not installed (run: pip install openpyxl)."
+        self.flush()
+        target_week = week_label or self.current_week_label
+        rows = self.read_week(target_week)
+        xlsx_path = self.get_week_excel_path(target_week)
+        ok, err = build_audit_excel(rows, xlsx_path)
+        return (True, xlsx_path) if ok else (False, err)
 
     def _read_csv_file(self, path: str):
         try:
@@ -1203,6 +1239,107 @@ def run_restore(archive_path: str, password: str, output_dir: str, log: AuditLog
 
 
 # --------------------------------------------------------------------------- #
+# Excel (.xlsx) formatted audit workbook
+# (module level, so AuditLog.export_excel() and the GUI can always find it)
+# --------------------------------------------------------------------------- #
+EXCEL_ROW_STYLE = {
+    OK:      {"fill": "EEF6E7", "fg": "1C2430", "status_fg": "14290A"},
+    FAILED:  {"fill": "F6E6E6", "fg": "8F3232", "status_fg": "8F3232"},
+    SKIPPED: {"fill": "FDF4DE", "fg": "7A4A00", "status_fg": "7A4A00"},
+    STOPPED: {"fill": "ECEFF3", "fg": "4A5668", "status_fg": "4A5668"},
+}
+EXCEL_WRAP_COLS = {"File / Folder", "From", "To", "Details"}
+
+
+def build_audit_excel(rows, xlsx_path: str):
+    """Build a styled, auto-filtered, newest-first Excel audit workbook atomically.
+    Returns (ok, error_message)."""
+    if not HAS_OPENPYXL:
+        return False, "The openpyxl library is not installed (run: pip install openpyxl)."
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Audit Log"
+
+    thin = Side(style="thin", color="000000")
+    border = Border(left=thin, right=thin, top=thin, bottom=thin)
+    header_fill = PatternFill(start_color="4472C4", end_color="4472C4", fill_type="solid")
+    header_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+    header_align = Alignment(horizontal="center", vertical="center")
+
+    # Row 1: styled uppercase headers
+    ws.append([col.upper() for col in LOG_FIELDS])
+    ws.row_dimensions[1].height = 26
+    for col_idx in range(1, len(LOG_FIELDS) + 1):
+        cell = ws.cell(row=1, column=col_idx)
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = header_align
+        cell.border = border
+
+    # Newest first, each row coloured by Status
+    fill_cache = {k: PatternFill(start_color=v["fill"], end_color=v["fill"], fill_type="solid")
+                  for k, v in EXCEL_ROW_STYLE.items()}
+    font_cache = {k: Font(name="Calibri", size=10, color=v["fg"])
+                  for k, v in EXCEL_ROW_STYLE.items()}
+    status_font_cache = {k: Font(name="Calibri", size=10, bold=True, color=v["status_fg"])
+                         for k, v in EXCEL_ROW_STYLE.items()}
+    default_font = Font(name="Calibri", size=10, color="1C2430")
+    align_left = Alignment(horizontal="left", vertical="center", wrap_text=False)
+    align_wrap = Alignment(horizontal="left", vertical="center", wrap_text=True)
+    align_center = Alignment(horizontal="center", vertical="center", wrap_text=False)
+
+    col_widths = [len(col) + 6 for col in LOG_FIELDS]  # extra room so AutoFilter arrows don't clip headers
+
+    sorted_rows = list(reversed(rows))
+    for r_idx, row in enumerate(sorted_rows, start=2):
+        status = (row.get("Status") or "").strip().upper()
+        row_fill = fill_cache.get(status)
+        row_font = font_cache.get(status, default_font)
+        st_font = status_font_cache.get(status, default_font)
+
+        for c_idx, field in enumerate(LOG_FIELDS, start=1):
+            val = row.get(field, BLANK) or BLANK
+            cell = ws.cell(row=r_idx, column=c_idx, value=val)
+            cell.border = border
+            if row_fill is not None:
+                cell.fill = row_fill
+            cell.font = st_font if field == "Status" else row_font
+            if field in ("Status", "Method", "Size"):
+                cell.alignment = align_center
+            elif field in EXCEL_WRAP_COLS:
+                cell.alignment = align_wrap
+            else:
+                cell.alignment = align_left
+
+            cap = 52 if field in EXCEL_WRAP_COLS else 28
+            col_widths[c_idx - 1] = min(cap, max(col_widths[c_idx - 1], len(str(val)) + 3))
+
+    for c_idx, width in enumerate(col_widths, start=1):
+        ws.column_dimensions[get_column_letter(c_idx)].width = width
+
+    # Freeze the header row + sort/filter dropdowns on every column
+    ws.freeze_panes = "A2"
+    last_col = get_column_letter(len(LOG_FIELDS))
+    last_row = max(len(sorted_rows) + 1, 1)
+    ws.auto_filter.ref = f"A1:{last_col}{last_row}"
+
+    tmp_path = xlsx_path + ".tmp.xlsx"
+    try:
+        os.makedirs(os.path.dirname(xlsx_path), exist_ok=True)
+        wb.save(tmp_path)
+        os.replace(tmp_path, xlsx_path)
+        return True, ""
+    except PermissionError:
+        _safe_remove(tmp_path)
+        return False, (f"Could not update '{os.path.basename(xlsx_path)}' because it is open in Excel. "
+                       "Close Excel and try again.")
+    except OSError as e:
+        _safe_remove(tmp_path)
+        return False, f"Could not save Excel workbook: {e}"
+
+
+# --------------------------------------------------------------------------- #
 # HTML report
 # --------------------------------------------------------------------------- #
 REPORT_CSS = """
@@ -1478,7 +1615,7 @@ class App(tk.Tk):
         self._update_restore_pw_ui()
         self._update_storage_labels()
 
-        # Persist initial audit_week_anchor if this is the first v1.4 launch
+        # Persist initial audit_week_anchor if this is the first launch
         self._save_settings()
 
         self.log.write(EV_OPENED, OK,
@@ -1778,8 +1915,9 @@ class App(tk.Tk):
         b.pack(fill="x", pady=(8, 0))
         ttk.Button(b, text="Refresh", command=self._refresh_all_log_views).pack(side="left")
         ttk.Button(b, text="📄  Export Report (HTML)", command=self.export_report).pack(side="left", padx=6)
-        ttk.Button(b, text="Open CSV (Excel)", command=self._open_selected_csv).pack(side="left")
-        ttk.Button(b, text="Open Week Folder", command=self._open_selected_week_folder).pack(side="left", padx=6)
+        ttk.Button(b, text="📊  Open Excel (.xlsx)", command=self._open_selected_excel).pack(side="left")
+        ttk.Button(b, text="Open Raw CSV", command=self._open_selected_csv).pack(side="left", padx=6)
+        ttk.Button(b, text="Open Week Folder", command=self._open_selected_week_folder).pack(side="left")
         ttk.Label(b, text="Tip: double-click any row for full details · scroll right for more columns",
                   foreground="#777").pack(side="right")
 
@@ -2307,6 +2445,13 @@ class App(tk.Tk):
         self.status_label.config(text=f"Transfer started ({trigger})...")
         threading.Thread(target=self._worker, args=(job, trigger, password), daemon=True).start()
 
+    def _refresh_excel_quietly(self):
+        """Keep the week's .xlsx up to date. A failure here must NEVER affect a transfer or restore."""
+        try:
+            self.log.export_excel(self.log.current_week_label)
+        except Exception:
+            pass
+
     def _worker(self, job, trigger, password):
         try:
             result = run_transfer(job, trigger, self.log,
@@ -2317,7 +2462,9 @@ class App(tk.Tk):
                            source=job.get("source", ""), destination=job.get("destination", ""),
                            details=f"The transfer stopped because of an error. {explain_error(e)}")
             result = {"status": FAILED, "summary": explain_error(e)}
+        # Always tell the window we're finished FIRST, so it can never get stuck on "running".
         self.q.put(("done", trigger, result))
+        self._refresh_excel_quietly()
 
     # ---------------- restore ---------------- #
     def start_restore(self):
@@ -2343,9 +2490,14 @@ class App(tk.Tk):
         threading.Thread(target=self._restore_worker, args=(arc, pw, out_dir), daemon=True).start()
 
     def _restore_worker(self, arc, pw, out_dir):
-        result = run_restore(arc, pw, out_dir, self.log,
-                             lambda d, t, n: self.q.put(("res_progress", d, t, n)))
+        try:
+            result = run_restore(arc, pw, out_dir, self.log,
+                                 lambda d, t, n: self.q.put(("res_progress", d, t, n)))
+        except Exception as e:
+            result = {"status": FAILED, "summary": f"Could not restore the archive. {explain_error(e)}"}
+        # Always tell the window we're finished FIRST, so it can never get stuck on "Starting restore...".
         self.q.put(("res_done", result))
+        self._refresh_excel_quietly()
 
     # ---------------- queue & scheduler tick ---------------- #
     def _poll_queue(self):
@@ -2517,6 +2669,18 @@ class App(tk.Tk):
         bb.grid(row=len(LOG_FIELDS), column=0, columnspan=2, sticky="e", pady=(10, 0))
         ttk.Button(bb, text="Copy details", command=copy_all).pack(side="left", padx=4)
         ttk.Button(bb, text="Close", command=win.destroy).pack(side="left")
+
+    def _open_selected_excel(self):
+        week = self.week_var.get() or self.log.current_week_label
+        try:
+            ok, res = self.log.export_excel(week)
+        except Exception as e:
+            messagebox.showerror(APP_NAME, f"Could not create the Excel workbook.\n\n{explain_error(e)}")
+            return
+        if not ok:
+            messagebox.showwarning(APP_NAME, res)
+            return
+        self._open_path(res)
 
     def _open_selected_csv(self):
         week = self.week_var.get() or self.log.current_week_label
