@@ -1,0 +1,11 @@
+# PyInstaller build artifacts
+build/
+dist/
+__pycache__/
+*.pyc
+
+# Local runtime files & logs (keep personal paths/data off GitHub)
+audit_log.csv
+audit_log_old_*.csv
+audit_report.html
+settings.json
