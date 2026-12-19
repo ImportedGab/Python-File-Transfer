@@ -347,11 +347,11 @@ def dpapi_decrypt(b64_blob: str):
 # Audit log (weekly rolling folders inside Audit Logs/)
 # --------------------------------------------------------------------------- #
 class AuditLog:
-    """Append-only CSV audit log stored in 7-day rolling folders under Audit Logs/.
+    """Append-only daily CSV audit logs grouped into 7-day rolling folders under Audit Logs/.
     - Active week folder: Audit Logs/<Mon D - D, YYYY>/
-    - Active CSV file   : <Mon D> - audit_log.csv  (e.g. 'Dec 19 - audit_log.csv')
-    - Active HTML report: <Mon D> - audit_report.html
-    - Automatically rolls over into a new weekly folder while running.
+    - Daily CSV file    : <Mon D> - audit_log.csv  (e.g. 'Dec 19 - audit_log.csv', 'Dec 20 - audit_log.csv')
+    - Weekly HTML report: <Mon D - D, YYYY> - audit_report.html
+    - Automatically rolls over at midnight (new daily CSV) and every 7 days (new week folder).
     - Queues writes per file path if a CSV is locked (e.g. open in Excel)."""
 
     def __init__(self, root_dir: str, anchor_date: date):
@@ -367,33 +367,36 @@ class AuditLog:
             self.user = BLANK
         self.computer = platform.node() or BLANK
 
+        self.current_day_date = None
         self.current_week_label = ""
         self.current_week_dir = ""
         self.path = ""
         self.report_path = ""
 
         with self._lock:
-            self._ensure_current_week_locked(migrate_legacy=True)
+            self._ensure_current_period_locked(migrate_legacy=True)
 
     def set_context(self, method: str, source: str, destination: str):
         self._ctx = {"method": method, "source": source, "destination": destination}
 
-    def _compute_week_paths(self, for_date: date):
+    def _compute_period_paths(self, for_date: date):
         w_start, w_end = week_span_for(for_date, self.anchor_date)
         label = format_week_folder_name(w_start, w_end)
-        prefix = format_date_prefix(w_start)
+        day_prefix = format_date_prefix(for_date)
         w_dir = os.path.join(self.root_dir, label)
-        csv_path = os.path.join(w_dir, f"{prefix} - audit_log.csv")
-        rep_path = os.path.join(w_dir, f"{prefix} - audit_report.html")
+        csv_path = os.path.join(w_dir, f"{day_prefix} - audit_log.csv")
+        rep_path = os.path.join(w_dir, f"{label} - audit_report.html")
         return label, w_dir, csv_path, rep_path
 
-    def _ensure_current_week_locked(self, migrate_legacy: bool = False) -> bool:
-        """Ensure today's weekly folder exists; returns True if the active week changed."""
-        label, w_dir, csv_path, rep_path = self._compute_week_paths(date.today())
-        changed = (label != self.current_week_label)
+    def _ensure_current_period_locked(self, migrate_legacy: bool = False) -> bool:
+        """Ensure today's weekly folder and daily CSV path are active; returns True on day/week rollover."""
+        today = date.today()
+        label, w_dir, csv_path, rep_path = self._compute_period_paths(today)
+        changed = (today != self.current_day_date) or (label != self.current_week_label)
         if not changed and os.path.isdir(w_dir):
             return False
         os.makedirs(w_dir, exist_ok=True)
+        self.current_day_date = today
         self.current_week_label = label
         self.current_week_dir = w_dir
         self.path = csv_path
@@ -431,9 +434,9 @@ class AuditLog:
             pass
 
     def check_rollover(self) -> bool:
-        """Check if today entered a new 7-day week; returns True if rolled over."""
+        """Check if today rolled into a new day or 7-day week; returns True if rolled over."""
         with self._lock:
-            return self._ensure_current_week_locked(migrate_legacy=False)
+            return self._ensure_current_period_locked(migrate_legacy=False)
 
     def write(self, what, status=OK, run_id="", trigger=BY_PROGRAM, method="",
               item="", source="", destination="", size="", details=""):
@@ -453,14 +456,14 @@ class AuditLog:
             if not str(row.get(k) or "").strip():
                 row[k] = BLANK
         with self._lock:
-            self._ensure_current_week_locked()
+            self._ensure_current_period_locked()
             self._pending.append((self.path, row))
             self._flush_locked()
 
     def flush(self) -> bool:
-        """Flush queued writes and check for weekly rollover. Returns True if week rolled over."""
+        """Flush queued writes and check for daily/weekly rollover. Returns True if period rolled over."""
         with self._lock:
-            rolled = self._ensure_current_week_locked()
+            rolled = self._ensure_current_period_locked()
             self._flush_locked()
             return rolled
 
@@ -498,46 +501,45 @@ class AuditLog:
     def list_weeks(self):
         """Return week folder labels sorted newest-first."""
         with self._lock:
-            self._ensure_current_week_locked()
-            active = self.current_week_label
-        items = []
-        seen = set()
-        if os.path.isdir(self.root_dir):
+            self._ensure_current_period_locked()
+            return self.list_weeks_unlocked()
+
+    def _csv_sort_key(self, folder: str, filename: str):
+        """Sort daily CSVs chronologically across single-digit days and month/year boundaries."""
+        full = os.path.join(folder, filename)
+        m = re.match(r"^([A-Za-z]{3})\s+(\d{1,2})\s*-", filename)
+        if m:
+            mon_low, day_num = m.group(1).lower(), int(m.group(2))
+            w_start = parse_week_folder_start(os.path.basename(folder))
+            if w_start is not None:
+                for offset in range(7):
+                    cand = w_start + timedelta(days=offset)
+                    if cand.strftime("%b").lower() == mon_low and cand.day == day_num:
+                        return (1, cand.toordinal(), filename)
             try:
-                for name in os.listdir(self.root_dir):
-                    full = os.path.join(self.root_dir, name)
-                    if not os.path.isdir(full):
-                        continue
-                    seen.add(name)
-                    d = parse_week_folder_start(name)
-                    if d is not None:
-                        sort_key = (1, d.toordinal(), name)
-                    else:
-                        try:
-                            sort_key = (0, int(os.path.getmtime(full)), name)
-                        except OSError:
-                            sort_key = (0, 0, name)
-                    items.append((sort_key, name))
-            except OSError:
+                ref_year = w_start.year if w_start else date.today().year
+                d = datetime.strptime(f"{m.group(1)} {day_num} {ref_year}", "%b %d %Y").date()
+                return (1, d.toordinal(), filename)
+            except ValueError:
                 pass
-        if active and active not in seen:
-            d = parse_week_folder_start(active)
-            items.append(((1, d.toordinal(), active) if d else (0, 0, active), active))
-        items.sort(key=lambda x: x[0], reverse=True)
-        return [name for _, name in items]
+        try:
+            return (0, int(os.path.getmtime(full)), filename)
+        except OSError:
+            return (0, 0, filename)
 
     def _csv_files_in_dir(self, folder: str):
         if not os.path.isdir(folder):
             return []
         found = []
         try:
-            for name in sorted(os.listdir(folder)):
+            for name in os.listdir(folder):
                 low = name.lower()
                 if low.endswith(".csv") and "_old_" not in low:
-                    found.append(os.path.join(folder, name))
+                    found.append(name)
         except OSError:
             pass
-        return found
+        found.sort(key=lambda fn: self._csv_sort_key(folder, fn))
+        return [os.path.join(folder, fn) for fn in found]
 
     def get_week_dir(self, week_label: str) -> str:
         if not week_label or week_label == ALL_WEEKS_LABEL:
@@ -545,12 +547,13 @@ class AuditLog:
         return os.path.join(self.root_dir, week_label)
 
     def get_week_csv_path(self, week_label: str) -> str:
+        """Return today's CSV for the active week, or the latest daily CSV for a past week."""
         if not week_label or week_label == ALL_WEEKS_LABEL or week_label == self.current_week_label:
             return self.path
         w_dir = os.path.join(self.root_dir, week_label)
         csvs = self._csv_files_in_dir(w_dir)
         if csvs:
-            return csvs[0]
+            return csvs[-1]
         d = parse_week_folder_start(week_label)
         prefix = format_date_prefix(d) if d else week_label
         return os.path.join(w_dir, f"{prefix} - audit_log.csv")
@@ -561,9 +564,7 @@ class AuditLog:
         if week_label == self.current_week_label:
             return self.report_path
         w_dir = os.path.join(self.root_dir, week_label)
-        d = parse_week_folder_start(week_label)
-        prefix = format_date_prefix(d) if d else week_label
-        return os.path.join(w_dir, f"{prefix} - audit_report.html")
+        return os.path.join(w_dir, f"{week_label} - audit_report.html")
 
     def _read_csv_file(self, path: str):
         try:
@@ -573,7 +574,7 @@ class AuditLog:
             return []
 
     def read_week(self, week_label: str = ""):
-        """Read all rows for a single week folder or ALL_WEEKS_LABEL (chronological)."""
+        """Read all daily CSV rows for a single week folder or ALL_WEEKS_LABEL (chronological)."""
         if not week_label:
             week_label = self.current_week_label
         rows = []
@@ -1438,6 +1439,7 @@ class App(tk.Tk):
         self.date_var = tk.StringVar()
         self.hour_var = tk.StringVar()
         self.min_var = tk.StringVar()
+        self.ampm_var = tk.StringVar(value="AM")
         self.repeat_var = tk.StringVar(value="Once")
 
         # Restore tab vars
@@ -1624,26 +1626,37 @@ class App(tk.Tk):
         # Schedule
         s = ttk.LabelFrame(p, text="Schedule", padding=10)
         s.pack(fill="x", pady=(8, 0))
-        ttk.Label(s, text="Date (YYYY-MM-DD):").grid(row=0, column=0, sticky="w")
-        ttk.Entry(s, textvariable=self.date_var, width=12).grid(row=0, column=1, padx=6, sticky="w")
-        ttk.Label(s, text="Time:").grid(row=0, column=2, padx=(14, 0), sticky="e")
-        ttk.Spinbox(s, from_=0, to=23, wrap=True, width=4, format="%02.0f",
-                    textvariable=self.hour_var).grid(row=0, column=3, padx=(6, 0))
-        ttk.Label(s, text=":").grid(row=0, column=4)
-        ttk.Spinbox(s, from_=0, to=59, wrap=True, width=4, format="%02.0f",
-                    textvariable=self.min_var).grid(row=0, column=5)
-        ttk.Label(s, text="(24-hour)").grid(row=0, column=6, padx=6)
-        ttk.Label(s, text="Repeat:").grid(row=0, column=7, padx=(14, 0))
-        ttk.Combobox(s, textvariable=self.repeat_var, values=list(REPEAT_DELTAS), state="readonly",
-                     width=8).grid(row=0, column=8, padx=6)
+        s.columnconfigure(1, weight=1)
+
+        ttk.Label(s, text="Date (YYYY-MM-DD):").grid(row=0, column=0, sticky="w", pady=3)
+        ttk.Entry(s, textvariable=self.date_var, width=18).grid(
+            row=0, column=1, padx=8, pady=3, sticky="w")
+
+        ttk.Label(s, text="Time:").grid(row=1, column=0, sticky="w", pady=3)
+        time_row = ttk.Frame(s)
+        time_row.grid(row=1, column=1, padx=8, pady=3, sticky="w")
+        ttk.Spinbox(time_row, from_=1, to=12, wrap=True, width=4, format="%02.0f",
+                    textvariable=self.hour_var).pack(side="left")
+        ttk.Label(time_row, text=":").pack(side="left", padx=2)
+        ttk.Spinbox(time_row, from_=0, to=59, wrap=True, width=4, format="%02.0f",
+                    textvariable=self.min_var).pack(side="left")
+        ttk.Combobox(time_row, textvariable=self.ampm_var, values=["AM", "PM"],
+                     state="readonly", width=4).pack(side="left", padx=(6, 0))
+        ttk.Label(time_row, text="(12-hour)", foreground="#666").pack(side="left", padx=(6, 0))
+
+        ttk.Label(s, text="Repeat:").grid(row=2, column=0, sticky="w", pady=3)
+        ttk.Combobox(s, textvariable=self.repeat_var, values=list(REPEAT_DELTAS),
+                     state="readonly", width=15).grid(
+            row=2, column=1, padx=8, pady=3, sticky="w")
+
         btns = ttk.Frame(s)
-        btns.grid(row=1, column=0, columnspan=9, sticky="w", pady=(8, 0))
+        btns.grid(row=3, column=0, columnspan=2, sticky="w", pady=(8, 0))
         self.btn_sched = ttk.Button(btns, text="🕒  Schedule", style="Big.TButton", command=self.schedule)
         self.btn_sched.pack(side="left")
         ttk.Button(btns, text="Cancel Schedule", style="Big.TButton", command=self.cancel_schedule).pack(
             side="left", padx=8)
         self.sched_label = ttk.Label(s, text="No transfer scheduled.", foreground="#555")
-        self.sched_label.grid(row=2, column=0, columnspan=9, sticky="w", pady=(6, 0))
+        self.sched_label.grid(row=4, column=0, columnspan=2, sticky="w", pady=(6, 0))
 
         # Progress & footer
         pr = ttk.Frame(p)
@@ -2022,8 +2035,9 @@ class App(tk.Tk):
     def _set_default_schedule_time(self):
         t = datetime.now() + timedelta(minutes=5)
         self.date_var.set(t.strftime("%Y-%m-%d"))
-        self.hour_var.set(t.strftime("%H"))
-        self.min_var.set(t.strftime("%M"))
+        self.hour_var.set(f"{(t.hour % 12) or 12:02d}")
+        self.min_var.set(f"{t.minute:02d}")
+        self.ampm_var.set("PM" if t.hour >= 12 else "AM")
 
     def _sync_log_context(self, *_):
         s, d = self.src_var.get().strip(), self.dst_var.get().strip()
@@ -2216,11 +2230,19 @@ class App(tk.Tk):
             messagebox.showerror(APP_NAME, err)
             return
         try:
+            h12 = int(self.hour_var.get().strip())
+            minute = int(self.min_var.get().strip())
+            ampm = self.ampm_var.get().strip().upper()
+            if not (1 <= h12 <= 12) or not (0 <= minute <= 59) or ampm not in ("AM", "PM"):
+                raise ValueError("Time out of range")
+            h24 = (0 if h12 == 12 else h12) if ampm == "AM" else (12 if h12 == 12 else h12 + 12)
             when = datetime.strptime(
-                f"{self.date_var.get().strip()} {int(self.hour_var.get()):02d}:{int(self.min_var.get()):02d}",
+                f"{self.date_var.get().strip()} {h24:02d}:{minute:02d}",
                 DT_FORMAT)
         except ValueError:
-            messagebox.showerror(APP_NAME, "Please enter a valid date (YYYY-MM-DD) and time.")
+            messagebox.showerror(
+                APP_NAME,
+                "Please enter a valid date (YYYY-MM-DD) and 12-hour time (01:00–12:59 AM/PM).")
             return
         if when <= datetime.now():
             messagebox.showerror(APP_NAME, "The scheduled time must be in the future.")
