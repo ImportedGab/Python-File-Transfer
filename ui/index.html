@@ -1,0 +1,1262 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Scheduled File Transfer</title>
+<style>
+  :root {
+    --bg: #ffffff;
+    --sidebar: #fafafa;
+    --muted-bg: #f4f4f5;
+    --card: #ffffff;
+    --border: #e4e4e7;
+    --border-strong: #d4d4d8;
+    --text: #09090b;
+    --muted: #71717a;
+    --primary: #09090b;
+    --primary-hover: #27272a;
+    --primary-fg: #ffffff;
+    --ok: #70ad3e;
+    --ok-text: #14532d;
+    --ok-tint: #eef6e7;
+    --fail: #8f3232;
+    --fail-tint: #f6e6e6;
+    --skip: #d99a1e;
+    --skip-text: #7a4a00;
+    --skip-tint: #fdf4de;
+    --stop: #6b7685;
+    --stop-tint: #eceff3;
+    --info-text: #0b5cad;
+    --radius: 10px;
+    --radius-sm: 6px;
+    --shadow-sm: 0 1px 2px rgba(9, 9, 11, 0.04);
+    --sidebar-w: 212px;
+  }
+
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; height: 100%;
+    font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+    font-size: 13px; color: var(--text); background: var(--bg);
+    -webkit-font-smoothing: antialiased;
+    overflow: hidden;
+  }
+
+  /* Layout shell */
+  .app { display: flex; height: 100vh; width: 100vw; }
+
+  /* Collapsible Sidebar */
+  .sidebar {
+    width: var(--sidebar-w); min-width: var(--sidebar-w);
+    background: var(--sidebar); border-right: 1px solid var(--border);
+    display: flex; flex-direction: column;
+    transition: width 0.18s ease, min-width 0.18s ease;
+    user-select: none; overflow: hidden;
+  }
+  .sidebar.collapsed { width: 58px; min-width: 58px; }
+
+  .sb-header {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 14px 12px 10px 14px; gap: 8px;
+  }
+  .brand { display: flex; align-items: center; gap: 9px; overflow: hidden; white-space: nowrap; }
+  .brand-icon {
+    width: 26px; height: 26px; min-width: 26px; border-radius: 6px;
+    background: var(--muted-bg); border: 1px solid var(--border);
+    display: grid; place-items: center; color: var(--text);
+  }
+  .brand-text { display: flex; flex-direction: column; line-height: 1.2; }
+  .brand-text b { font-size: 13px; font-weight: 650; }
+  .brand-text span { font-size: 11px; color: var(--muted); }
+  .sb-toggle-top {
+    border: none; background: transparent; color: var(--muted);
+    cursor: pointer; padding: 4px; border-radius: 5px; display: grid; place-items: center;
+  }
+  .sb-toggle-top:hover { background: var(--muted-bg); color: var(--text); }
+
+  .sb-menu-btn {
+    margin: 4px 10px 6px; padding: 6px 8px; border: none; background: transparent;
+    color: var(--text); font-size: 12.5px; font-weight: 600;
+    display: flex; align-items: center; gap: 8px; border-radius: var(--radius-sm);
+    cursor: pointer; white-space: nowrap; overflow: hidden;
+  }
+  .sb-menu-btn:hover { background: var(--muted-bg); }
+
+  .sb-nav { display: flex; flex-direction: column; gap: 3px; padding: 0 10px; flex: 1; }
+  .nav-item {
+    display: flex; align-items: center; gap: 10px; padding: 8px 10px;
+    border: none; background: transparent; border-radius: var(--radius-sm);
+    color: #27272a; font-size: 13px; font-weight: 500; cursor: pointer;
+    text-align: left; white-space: nowrap; overflow: hidden;
+    transition: background 0.12s ease, color 0.12s ease;
+  }
+  .nav-item:hover { background: var(--muted-bg); color: var(--text); }
+  .nav-item.active { background: var(--primary); color: var(--primary-fg); font-weight: 600; }
+  .nav-item svg { width: 16px; height: 16px; min-width: 16px; }
+
+  .sb-footer {
+    border-top: 1px solid var(--border); padding: 10px;
+  }
+  .sb-collapse-btn {
+    width: 100%; display: flex; align-items: center; gap: 8px;
+    padding: 7px 10px; border: none; background: transparent; color: #3f3f46;
+    font-size: 12.5px; font-weight: 500; border-radius: var(--radius-sm);
+    cursor: pointer; white-space: nowrap; overflow: hidden;
+  }
+  .sb-collapse-btn:hover { background: var(--muted-bg); color: var(--text); }
+
+  .sidebar.collapsed .brand-text,
+  .sidebar.collapsed .sb-label,
+  .sidebar.collapsed .sb-toggle-top { display: none; }
+  .sidebar.collapsed .sb-header { justify-content: center; padding: 14px 8px 10px; }
+  .sidebar.collapsed .sb-menu-btn,
+  .sidebar.collapsed .nav-item,
+  .sidebar.collapsed .sb-collapse-btn { justify-content: center; padding-left: 0; padding-right: 0; }
+
+  /* Main content column */
+  .main { flex: 1; display: flex; flex-direction: column; min-width: 0; background: #fbfbfc; }
+  .scroll-area { flex: 1; overflow-y: auto; padding: 18px 24px 16px; }
+
+  .page { display: none; max-width: 1080px; }
+  .page.active { display: block; }
+
+  .page-head { margin-bottom: 14px; padding-bottom: 12px; border-bottom: 1px solid var(--border); }
+  .page-head h1 { margin: 0 0 2px; font-size: 20px; font-weight: 700; letter-spacing: -0.02em; }
+  .page-head p { margin: 0; font-size: 12.5px; color: var(--muted); }
+
+  /* Cards */
+  .card {
+    background: var(--card); border: 1px solid var(--border);
+    border-radius: var(--radius); padding: 14px 16px; margin-bottom: 10px;
+    box-shadow: var(--shadow-sm);
+  }
+  .card-title {
+    display: flex; align-items: center; gap: 7px;
+    font-size: 12.5px; font-weight: 600; color: var(--text); margin-bottom: 10px;
+  }
+  .card-title svg { width: 15px; height: 15px; color: #3f3f46; }
+
+  /* Form controls */
+  .field-row {
+    display: grid; grid-template-columns: 96px 1fr auto; gap: 10px; align-items: center;
+    margin-bottom: 8px;
+  }
+  .field-row:last-child { margin-bottom: 0; }
+  .field-label { font-size: 12.5px; color: #27272a; font-weight: 500; }
+
+  .input-wrap { position: relative; display: flex; align-items: center; width: 100%; }
+  .input-icon {
+    position: absolute; left: 10px; color: var(--muted); pointer-events: none;
+    display: grid; place-items: center;
+  }
+  .input-icon svg { width: 14px; height: 14px; }
+
+  input[type="text"], input[type="password"], input[type="date"], input[type="number"], select {
+    height: 33px; padding: 0 10px; border: 1px solid var(--border);
+    border-radius: var(--radius-sm); background: #fff; color: var(--text);
+    font-family: inherit; font-size: 12.5px; outline: none;
+    transition: border-color 0.12s ease, box-shadow 0.12s ease;
+    width: 100%;
+  }
+  .input-wrap.with-icon input { padding-left: 30px; }
+  .input-wrap.with-eye input { padding-right: 34px; }
+  .pw-eye-btn {
+    position: absolute; right: 6px; top: 50%; transform: translateY(-50%);
+    width: 24px; height: 24px; border: none; background: transparent;
+    color: var(--muted); cursor: pointer; display: grid; place-items: center;
+    border-radius: 4px; padding: 0;
+  }
+  .pw-eye-btn:hover { background: var(--muted-bg); color: var(--text); }
+  .pw-eye-btn svg { width: 15px; height: 15px; }
+
+  input:focus, select:focus {
+    border-color: #71717a; box-shadow: 0 0 0 2px rgba(9, 9, 11, 0.08);
+  }
+  input:disabled, select:disabled {
+    background: var(--muted-bg); color: var(--muted); cursor: not-allowed;
+  }
+
+  /* Radios & checkboxes */
+  .radio-row { display: flex; flex-wrap: wrap; align-items: center; gap: 18px; }
+  .choice-label {
+    display: inline-flex; align-items: center; gap: 7px; cursor: pointer;
+    font-size: 12.5px; color: #27272a; font-weight: 500;
+  }
+  input[type="radio"], input[type="checkbox"] {
+    width: 15px; height: 15px; accent-color: var(--primary); cursor: pointer; margin: 0;
+  }
+
+  /* Buttons */
+  .btn {
+    height: 33px; padding: 0 13px; border-radius: var(--radius-sm);
+    font-family: inherit; font-size: 12.5px; font-weight: 500;
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    cursor: pointer; border: 1px solid var(--border); background: #fff; color: var(--text);
+    transition: background 0.12s ease, border-color 0.12s ease, opacity 0.12s ease;
+    white-space: nowrap;
+  }
+  .btn:hover:not(:disabled) { background: var(--muted-bg); border-color: var(--border-strong); }
+  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .btn-primary {
+    background: var(--primary); border-color: var(--primary); color: var(--primary-fg); font-weight: 600;
+  }
+  .btn-primary:hover:not(:disabled) { background: var(--primary-hover); border-color: var(--primary-hover); }
+  .btn-sm { height: 27px; padding: 0 10px; font-size: 12px; }
+  .btn-danger-outline { color: var(--fail); }
+  .btn-danger-outline:hover:not(:disabled) { background: var(--fail-tint); border-color: #dca5a5; }
+  .btn svg { width: 14px; height: 14px; }
+
+  .inline-grid-2 {
+    display: grid; grid-template-columns: auto 250px auto 150px; gap: 10px 14px;
+    align-items: center; margin-top: 10px;
+  }
+  .pw-grid {
+    display: grid; grid-template-columns: auto 1fr auto 1fr auto; gap: 8px 10px;
+    align-items: center; margin-top: 10px;
+  }
+  .sched-stack {
+    display: flex; flex-direction: column; gap: 8px; margin-bottom: 12px;
+  }
+  .sched-field {
+    display: grid; grid-template-columns: 140px auto; align-items: center; gap: 10px;
+    justify-content: start;
+  }
+  .sched-time-group { display: flex; align-items: center; gap: 6px; }
+  .sched-field input[type="date"],
+  .sched-field select { width: 156px; }
+  .sched-field input[type="number"] { width: 52px; text-align: center; padding: 0 4px; }
+  .sched-field select.ampm-select { width: 68px; }
+
+  .status-inline {
+    display: flex; align-items: center; flex-wrap: wrap; gap: 8px;
+    margin-top: 10px; font-size: 12px; font-weight: 500;
+  }
+  .status-inline.ok { color: #2e6b1e; }
+  .status-inline.warn { color: var(--fail); }
+  .warn-note {
+    display: flex; align-items: center; gap: 6px; margin-top: 8px;
+    font-size: 11.5px; color: var(--skip-text);
+  }
+  .muted-note { font-size: 11.5px; color: var(--muted); margin-top: 6px; line-height: 1.45; }
+  .block-hint { color: var(--fail); font-size: 12px; font-weight: 500; margin-left: 8px; }
+  .sched-text { font-size: 12px; color: var(--muted); margin-top: 8px; word-break: break-word; }
+  .sched-text.info { color: var(--info-text); font-weight: 500; }
+  .sched-text.danger { color: var(--fail); font-weight: 600; }
+
+  /* Progress footer */
+  .footer-bar {
+    border-top: 1px solid var(--border); background: #fff;
+    padding: 10px 24px 11px;
+  }
+  .progress-track {
+    width: 100%; height: 6px; background: var(--muted-bg);
+    border-radius: 999px; overflow: hidden; margin-bottom: 6px;
+  }
+  .progress-fill {
+    height: 100%; width: 0%; background: var(--primary);
+    border-radius: 999px; transition: width 0.15s ease;
+  }
+  .footer-status { font-size: 12px; color: #3f3f46; }
+  .footer-log-path {
+    font-size: 11.5px; color: var(--muted); margin-top: 2px;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .footer-warn {
+    font-size: 11.5px; color: var(--fail); font-weight: 600; margin-top: 3px; display: none;
+  }
+
+  /* Audit Log view */
+  .summary-banner {
+    padding: 10px 14px; border-radius: var(--radius); margin-bottom: 10px;
+    font-size: 12.5px; border: 1px solid var(--border); background: #f4f7fb; color: #1c2430;
+    line-height: 1.45;
+  }
+  .summary-banner.OK { background: var(--ok-tint); border-color: #c2dea8; color: #14290a; }
+  .summary-banner.FAILED { background: var(--fail-tint); border-color: #e3b2b2; color: var(--fail); }
+  .summary-banner.SKIPPED { background: var(--skip-tint); border-color: #edd08c; color: var(--skip-text); }
+  .summary-banner.STOPPED { background: var(--stop-tint); border-color: #cfd6df; color: #334155; }
+
+  .log-toolbar {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 10px;
+  }
+  .log-toolbar select { width: auto; min-width: 150px; }
+  .log-toolbar input[type="text"] { width: 200px; }
+  .log-count { margin-left: auto; font-size: 11.5px; color: var(--muted); }
+
+  .table-wrap {
+    border: 1px solid var(--border); border-radius: var(--radius); background: #fff;
+    overflow: auto; max-height: calc(100vh - 300px); min-height: 220px;
+  }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  thead th {
+    position: sticky; top: 0; background: #fafafa; z-index: 1;
+    text-align: left; padding: 8px 10px; font-weight: 600; color: #3f3f46;
+    border-bottom: 1px solid var(--border); white-space: nowrap;
+  }
+  tbody td {
+    padding: 7px 10px; border-bottom: 1px solid #f4f4f5; vertical-align: top;
+    max-width: 340px; word-break: break-word;
+  }
+  tbody td.nw { white-space: nowrap; }
+  tbody tr { cursor: pointer; }
+  tbody tr:hover td { filter: brightness(0.98); }
+  tbody tr.st-FAILED td { background: var(--fail-tint); color: var(--fail); }
+  tbody tr.st-SKIPPED td { background: var(--skip-tint); color: var(--skip-text); }
+  tbody tr.st-STOPPED td { background: var(--stop-tint); color: #475569; }
+  tbody tr.st-OK td { background: #fff; }
+
+  .badge {
+    display: inline-block; padding: 1px 8px; border-radius: 999px;
+    font-size: 10.5px; font-weight: 700; letter-spacing: 0.02em;
+  }
+  .badge.OK { background: var(--ok); color: #14290a; }
+  .badge.FAILED { background: var(--fail); color: #fff; }
+  .badge.SKIPPED { background: var(--skip); color: #2b1d00; }
+  .badge.STOPPED { background: var(--stop); color: #fff; }
+
+  /* Settings info grid */
+  .info-grid {
+    display: grid; grid-template-columns: 140px 1fr; gap: 7px 12px; font-size: 12.5px;
+    margin-bottom: 12px;
+  }
+  .info-grid .k { color: var(--muted); font-weight: 500; }
+  .info-grid .v { color: var(--text); word-break: break-all; }
+  .info-grid .v.accent { color: var(--info-text); font-weight: 500; }
+
+  /* Modal */
+  .modal-backdrop {
+    position: fixed; inset: 0; background: rgba(9, 9, 11, 0.35);
+    display: none; align-items: center; justify-content: center; z-index: 50; padding: 16px;
+  }
+  .modal-backdrop.open { display: flex; }
+  .modal {
+    background: #fff; border: 1px solid var(--border); border-radius: var(--radius);
+    width: min(560px, 100%); max-height: 85vh; display: flex; flex-direction: column;
+    box-shadow: 0 18px 40px rgba(0, 0, 0, 0.16);
+  }
+  .modal-head { padding: 14px 16px 10px; border-bottom: 1px solid var(--border); font-weight: 650; font-size: 14px; }
+  .modal-body { padding: 14px 16px; overflow-y: auto; font-size: 12.5px; line-height: 1.5; }
+  .modal-foot {
+    padding: 10px 16px; border-top: 1px solid var(--border);
+    display: flex; justify-content: flex-end; gap: 8px;
+  }
+  .detail-grid { display: grid; grid-template-columns: 120px 1fr; gap: 6px 10px; }
+  .detail-grid .dk { font-weight: 600; color: #3f3f46; }
+  .detail-grid .dv {
+    background: var(--muted-bg); border-radius: 5px; padding: 4px 8px;
+    font-family: Consolas, monospace; font-size: 11.5px; word-break: break-all;
+  }
+
+  /* Toast */
+  .toast-box {
+    position: fixed; right: 20px; bottom: 72px; z-index: 60;
+    display: flex; flex-direction: column; gap: 8px; pointer-events: none;
+  }
+  .toast {
+    background: var(--text); color: #fff; padding: 9px 14px; border-radius: var(--radius-sm);
+    font-size: 12.5px; box-shadow: 0 8px 20px rgba(0, 0, 0, 0.18); max-width: 400px;
+  }
+  .toast.error { background: var(--fail); }
+  .toast.ok { background: #1e4620; }
+
+  .hidden { display: none !important; }
+  .flex-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+</style>
+</head>
+<body>
+<div class="app">
+  <!-- Collapsible Sidebar -->
+  <aside id="sidebar" class="sidebar">
+    <div class="sb-header">
+      <div class="brand">
+        <div class="brand-icon">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 19V5"/><path d="m5 12 7-7 7 7"/>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <b>File Transfer</b>
+          <span id="sb-version">v1.4</span>
+        </div>
+      </div>
+      <button class="sb-toggle-top" onclick="toggleSidebar()" title="Collapse sidebar">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="m11 17-5-5 5-5"/><path d="m18 17-5-5 5-5"/></svg>
+      </button>
+    </div>
+
+    <button class="sb-menu-btn" onclick="toggleSidebar()" title="Toggle Menu">
+      <svg id="menu-chev" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="m15 18-6-6 6-6"/></svg>
+      <span class="sb-label">Menu</span>
+    </button>
+
+    <nav class="sb-nav">
+      <button class="nav-item active" data-tab="transfer" onclick="switchTab('transfer')" title="Transfer">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="m9 15 2 2 4-4"/></svg>
+        <span class="sb-label">Transfer</span>
+      </button>
+      <button class="nav-item" data-tab="restore" onclick="switchTab('restore')" title="Restore">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>
+        <span class="sb-label">Restore</span>
+      </button>
+      <button class="nav-item" data-tab="log" onclick="switchTab('log')" title="Audit Log">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6"/><path d="M16 13H8"/><path d="M16 17H8"/><path d="M10 9H8"/></svg>
+        <span class="sb-label">Audit Log</span>
+      </button>
+      <button class="nav-item" data-tab="settings" onclick="switchTab('settings')" title="Settings">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
+        <span class="sb-label">Settings</span>
+      </button>
+    </nav>
+
+    <div class="sb-footer">
+      <button class="sb-collapse-btn" onclick="toggleSidebar()" title="Collapse / Expand">
+        <svg id="foot-chev" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="m15 18-6-6 6-6"/></svg>
+        <span class="sb-label" id="foot-collapse-lbl">Collapse</span>
+      </button>
+    </div>
+  </aside>
+
+  <!-- Main Workspace -->
+  <div class="main">
+    <div class="scroll-area">
+
+      <!-- TRANSFER TAB -->
+      <section id="tab-transfer" class="page active">
+        <div class="page-head">
+          <h1>Transfer</h1>
+          <p>Configure source, destination, and schedule options</p>
+        </div>
+
+        <!-- Folders -->
+        <div class="card">
+          <div class="card-title">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>
+            Folders
+          </div>
+          <div class="field-row">
+            <label class="field-label" for="src-input">Source</label>
+            <div class="input-wrap with-icon">
+              <span class="input-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg></span>
+              <input id="src-input" type="text" placeholder="Choose source folder..." />
+            </div>
+            <button class="btn" onclick="browseFolder('src-input')">Browse...</button>
+          </div>
+          <div class="field-row">
+            <label class="field-label" for="dst-input">Destination</label>
+            <div class="input-wrap with-icon">
+              <span class="input-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg></span>
+              <input id="dst-input" type="text" placeholder="Choose destination folder..." />
+            </div>
+            <button class="btn" onclick="browseFolder('dst-input')">Browse...</button>
+          </div>
+        </div>
+
+        <!-- Transfer options -->
+        <div class="card">
+          <div class="card-title">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 21v-7"/><path d="M4 10V3"/><path d="M12 21v-9"/><path d="M12 8V3"/><path d="M20 21v-5"/><path d="M20 12V3"/><path d="M1 14h6"/><path d="M9 8h6"/><path d="M17 16h6"/></svg>
+            Transfer options
+          </div>
+          <div class="radio-row">
+            <span class="field-label" style="min-width:60px">Method:</span>
+            <label class="choice-label"><input type="radio" name="mode" value="copy" checked onchange="updateProtectionUI()" /> Copy (keep originals)</label>
+            <label class="choice-label"><input type="radio" name="mode" value="move" onchange="updateProtectionUI()" /> Move (remove from source after verification)</label>
+          </div>
+          <div id="conflict-row" class="field-row hidden" style="margin-top:10px;grid-template-columns:150px 260px;">
+            <label class="field-label" for="conflict-select">If a file already exists:</label>
+            <select id="conflict-select"></select>
+          </div>
+        </div>
+
+        <!-- Protection -->
+        <div class="card">
+          <div class="card-title">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/></svg>
+            Protection (Compression &amp; Encryption)
+          </div>
+          <label class="choice-label">
+            <input id="protect-chk" type="checkbox" checked onchange="updateProtectionUI()" />
+            Compress and encrypt (7z, AES-256, file names hidden)
+          </label>
+
+          <div class="inline-grid-2">
+            <label class="field-label" for="pw-mode-select">Password option</label>
+            <select id="pw-mode-select" onchange="updateProtectionUI()"></select>
+            <label class="field-label" for="level-select">Compression level</label>
+            <select id="level-select"></select>
+          </div>
+
+          <!-- Default password status bar -->
+          <div id="def-pw-bar" class="status-inline ok">
+            <span id="def-pw-status-txt">Using saved default password from Settings.</span>
+            <button id="btn-go-settings" class="btn btn-sm" onclick="switchTab('settings')">Manage in Settings</button>
+          </div>
+
+          <!-- Custom password inputs -->
+          <div id="custom-pw-wrap" class="hidden">
+            <div class="pw-grid">
+              <label class="field-label" for="pw-input">Password</label>
+              <input id="pw-input" type="password" placeholder="Minimum 12 characters" oninput="updateProtectionUI()" />
+              <label class="field-label" for="pw-confirm-input">Confirm</label>
+              <input id="pw-confirm-input" type="password" placeholder="Re-enter password" oninput="updateProtectionUI()" />
+              <label class="choice-label"><input id="show-pw-chk" type="checkbox" onchange="togglePw('show-pw-chk',['pw-input','pw-confirm-input'])" /> Show</label>
+            </div>
+            <div id="pw-hint" class="muted-note"></div>
+          </div>
+
+          <div class="warn-note">
+            <span>&#9888;</span>
+            <span>No password recovery: if you lose the password, the archive cannot be opened.</span>
+          </div>
+        </div>
+
+        <!-- Run now -->
+        <div class="card">
+          <div class="card-title">Run now</div>
+          <div class="flex-row">
+            <button id="btn-run" class="btn btn-primary" onclick="onRunNow()">
+              <svg viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+              Run Now
+            </button>
+            <button id="btn-stop" class="btn" disabled onclick="onStopRun()">
+              <svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="1"/></svg>
+              Stop
+            </button>
+            <span id="block-hint" class="block-hint"></span>
+          </div>
+        </div>
+
+        <!-- Schedule -->
+        <div class="card">
+          <div class="card-title">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+            Schedule
+          </div>
+          <div class="sched-stack">
+            <div class="sched-field">
+              <label class="field-label" for="sched-date">Date (YYYY-MM-DD)</label>
+              <input id="sched-date" type="date" />
+            </div>
+            <div class="sched-field">
+              <label class="field-label" for="sched-hour">Time</label>
+              <div class="sched-time-group">
+                <input id="sched-hour" type="number" min="1" max="12" value="12" onchange="padHour12(this)" />
+                <span>:</span>
+                <input id="sched-min" type="number" min="0" max="59" value="00" onchange="padTime(this,59)" />
+                <select id="sched-ampm" class="ampm-select">
+                  <option value="AM">AM</option>
+                  <option value="PM">PM</option>
+                </select>
+                <span class="muted-note" style="margin:0">(12-hour)</span>
+              </div>
+            </div>
+            <div class="sched-field">
+              <label class="field-label" for="sched-repeat">Repeat</label>
+              <select id="sched-repeat"></select>
+            </div>
+          </div>
+          <div class="flex-row">
+            <button id="btn-schedule" class="btn btn-primary" onclick="onSchedule()">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+              Schedule
+            </button>
+            <button class="btn" onclick="onCancelSchedule()">Cancel Schedule</button>
+          </div>
+          <div id="sched-label" class="sched-text">No transfer scheduled.</div>
+        </div>
+      </section>
+
+      <!-- RESTORE TAB -->
+      <section id="tab-restore" class="page">
+        <div class="page-head">
+          <h1>Restore</h1>
+          <p>Decrypt, extract, and verify a protected .7z archive</p>
+        </div>
+
+        <div class="card">
+          <div class="card-title">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/></svg>
+            Restore an encrypted archive (.7z)
+          </div>
+          <div class="field-row" style="grid-template-columns:125px 1fr auto;">
+            <label class="field-label" for="res-arc">Archive file (.7z)</label>
+            <input id="res-arc" type="text" placeholder="Choose .7z archive file..." />
+            <button class="btn" onclick="browseArchive()">Browse...</button>
+          </div>
+          <div class="field-row" style="grid-template-columns:125px 1fr auto;">
+            <label class="field-label" for="res-pw">Password</label>
+            <input id="res-pw" type="password" placeholder="Enter archive password" />
+            <label class="choice-label" style="min-width:74px;justify-content:center;">
+              <input id="res-show-chk" type="checkbox" onchange="togglePw('res-show-chk',['res-pw'])" /> Show
+            </label>
+          </div>
+          <div style="margin:2px 0 10px 135px;">
+            <label class="choice-label">
+              <input id="res-use-def" type="checkbox" onchange="updateRestorePwUI()" />
+              Use saved default password (from Settings)
+            </label>
+          </div>
+          <div class="field-row" style="grid-template-columns:125px 1fr auto;">
+            <label class="field-label" for="res-out">Output folder</label>
+            <input id="res-out" type="text" placeholder="Choose folder to extract files into..." />
+            <button class="btn" onclick="browseFolder('res-out')">Browse...</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="flex-row">
+            <button id="btn-restore" class="btn btn-primary" onclick="onRestore()">Restore &amp; Verify</button>
+            <span class="muted-note" style="margin:0">The password is checked before anything is written to disk. Restores are logged.</span>
+          </div>
+          <div style="margin-top:14px;">
+            <div class="progress-track"><div id="res-progress-fill" class="progress-fill"></div></div>
+            <div id="res-status" class="footer-status">Choose an archive and output folder to restore.</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- AUDIT LOG TAB -->
+      <section id="tab-log" class="page">
+        <div class="page-head">
+          <h1>Audit Log</h1>
+          <p>Browse weekly transfer records, failures, and export HTML reports</p>
+        </div>
+
+        <div id="log-summary" class="summary-banner">No transfers recorded yet.</div>
+
+        <div class="log-toolbar">
+          <label class="field-label" for="week-select">Week</label>
+          <select id="week-select" onchange="refreshLog()"></select>
+          <label class="field-label" for="show-select" style="margin-left:6px">Show</label>
+          <select id="show-select" onchange="refreshLog()">
+            <option>All activity</option>
+            <option>Run summaries</option>
+            <option>File details</option>
+            <option>Problems only</option>
+          </select>
+          <label class="field-label" for="log-search" style="margin-left:6px">Search</label>
+          <input id="log-search" type="text" placeholder="Filter entries..." oninput="debouncedLogRefresh()" />
+          <button class="btn btn-sm" onclick="clearLogSearch()">Clear</button>
+          <span id="log-count" class="log-count"></span>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>When</th><th>What Happened</th><th>Status</th><th>Method</th>
+                <th>Triggered By</th><th>File / Folder</th><th>From</th><th>To</th>
+                <th>Size</th><th>Details</th>
+              </tr>
+            </thead>
+            <tbody id="log-tbody"></tbody>
+          </table>
+        </div>
+
+        <div class="flex-row" style="margin-top:10px;">
+          <button class="btn" onclick="refreshLog()">Refresh</button>
+          <button class="btn btn-primary" onclick="onExportReport()">Export Report (HTML)</button>
+          <button class="btn" onclick="onOpenTarget('csv')">Open CSV (Excel)</button>
+          <button class="btn" onclick="onOpenTarget('week_dir')">Open Week Folder</button>
+          <span class="muted-note" style="margin:0 0 0 auto;">Click any row for full details</span>
+        </div>
+      </section>
+
+      <!-- SETTINGS TAB -->
+      <section id="tab-settings" class="page">
+        <div class="page-head">
+          <h1>Settings</h1>
+          <p>Manage your saved default Protection password and Audit Logs location</p>
+        </div>
+
+        <div class="card">
+          <div class="card-title">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+            Default Protection Password
+          </div>
+          <div id="set-pw-status" class="status-inline" style="margin:0 0 12px;">No default password is saved.</div>
+
+          <div class="field-row" style="grid-template-columns:150px 320px;justify-content:start;">
+            <label class="field-label" for="set-pw">New default password</label>
+            <div class="input-wrap with-eye">
+              <input id="set-pw" type="password" placeholder="Minimum 12 characters" oninput="updateSettingsPwUI()" />
+              <button type="button" class="pw-eye-btn" onclick="togglePwEye('set-pw', this)" title="Show / Hide password" aria-label="Show password">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+              </button>
+            </div>
+          </div>
+          <div class="field-row" style="grid-template-columns:150px 320px;justify-content:start;">
+            <label class="field-label" for="set-pw-confirm">Confirm password</label>
+            <div class="input-wrap with-eye">
+              <input id="set-pw-confirm" type="password" placeholder="Re-enter password" oninput="updateSettingsPwUI()" />
+              <button type="button" class="pw-eye-btn" onclick="togglePwEye('set-pw-confirm', this)" title="Show / Hide password" aria-label="Show password">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+              </button>
+            </div>
+          </div>
+          <div id="set-pw-hint" class="muted-note" style="margin-bottom:10px;"></div>
+
+          <div class="flex-row">
+            <button id="btn-save-def-pw" class="btn btn-primary" disabled onclick="onSaveDefaultPw()">Save Default Password</button>
+            <button id="btn-clear-def-pw" class="btn btn-danger-outline" disabled onclick="onClearDefaultPw()">Clear Default Password</button>
+          </div>
+          <div id="dpapi-note" class="muted-note"></div>
+          <div class="muted-note">Scheduled jobs snapshot the password at Schedule time, so updating or clearing the default password later will not break pending schedules.</div>
+          <div class="warn-note"><span>&#9888;</span><span>No password recovery: if you lose your default password, archives encrypted with it cannot be opened.</span></div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>
+            Audit Logs Storage (Weekly Folders)
+          </div>
+          <div class="info-grid">
+            <div class="k">Audit Logs folder</div><div id="st-root-dir" class="v"></div>
+            <div class="k">Active week folder</div><div id="st-week-dir" class="v accent"></div>
+            <div class="k">Active CSV log</div><div id="st-csv-name" class="v"></div>
+            <div class="k">Weekly cycle</div><div id="st-anchor" class="v" style="color:var(--muted)"></div>
+          </div>
+          <div class="flex-row">
+            <button class="btn" onclick="onOpenTarget('root_dir')">Open Audit Logs Folder</button>
+            <button class="btn" onclick="onOpenTarget('active_week_dir')">Open Active Week Folder</button>
+          </div>
+        </div>
+      </section>
+
+    </div>
+
+    <!-- Global Status Footer -->
+    <div class="footer-bar">
+      <div class="progress-track"><div id="progress-fill" class="progress-fill"></div></div>
+      <div id="status-text" class="footer-status">Ready.</div>
+      <div id="footer-warn" class="footer-warn"></div>
+      <div id="footer-log-path" class="footer-log-path"></div>
+    </div>
+  </div>
+</div>
+
+<!-- Modal (used for row details & confirmations) -->
+<div id="modal-backdrop" class="modal-backdrop" onclick="if (event.target === this) closeModal()">
+  <div class="modal">
+    <div id="modal-title" class="modal-head"></div>
+    <div id="modal-body" class="modal-body"></div>
+    <div id="modal-foot" class="modal-foot"></div>
+  </div>
+</div>
+
+<div id="toast-box" class="toast-box"></div>
+
+<script>
+  const state = {
+    minPwLen: 12,
+    hasPy7zr: true,
+    dpapi: true,
+    hasDefPw: false,
+    running: false,
+    restoring: false,
+    allWeeksLabel: "All weeks",
+    logFields: [],
+    rowCache: [],
+  };
+
+  const $ = (id) => document.getElementById(id);
+  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => (
+    { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]
+  ));
+  const api = () => window.pywebview && window.pywebview.api;
+
+  function toast(msg, kind = "") {
+    const el = document.createElement("div");
+    el.className = "toast " + kind;
+    el.textContent = msg;
+    $("toast-box").appendChild(el);
+    setTimeout(() => el.remove(), 3800);
+  }
+
+  function showModal(title, bodyHtml, buttons) {
+    $("modal-title").textContent = title;
+    $("modal-body").innerHTML = bodyHtml;
+    const foot = $("modal-foot");
+    foot.innerHTML = "";
+    buttons.forEach((b) => {
+      const btn = document.createElement("button");
+      btn.className = "btn " + (b.cls || "");
+      btn.textContent = b.label;
+      btn.onclick = () => { if (b.onClick) b.onClick(); if (b.close !== false) closeModal(); };
+      foot.appendChild(btn);
+    });
+    $("modal-backdrop").classList.add("open");
+  }
+  function closeModal() { $("modal-backdrop").classList.remove("open"); }
+
+  function confirmModal(title, message, confirmLabel = "Continue") {
+    return new Promise((resolve) => {
+      let decided = false;
+      showModal(title, `<p style="margin:0;white-space:pre-line;">${esc(message)}</p>`, [
+        { label: "Cancel", onClick: () => { decided = true; resolve(false); } },
+        { label: confirmLabel, cls: "btn-primary", onClick: () => { decided = true; resolve(true); } },
+      ]);
+      const bd = $("modal-backdrop");
+      const oldClick = bd.onclick;
+      bd.onclick = (e) => { if (e.target === bd) { closeModal(); if (!decided) resolve(false); bd.onclick = oldClick; } };
+    });
+  }
+
+  function toggleSidebar() {
+    const sb = $("sidebar");
+    const c = sb.classList.toggle("collapsed");
+    $("foot-collapse-lbl").textContent = c ? "Expand" : "Collapse";
+    $("foot-chev").innerHTML = c
+      ? '<path d="m9 18 6-6-6-6"/>'
+      : '<path d="m15 18-6-6 6-6"/>';
+  }
+
+  function switchTab(tab) {
+    document.querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
+    document.querySelectorAll(".page").forEach((p) => p.classList.toggle("active", p.id === "tab-" + tab));
+    if (tab === "log") refreshLog();
+  }
+
+  function togglePw(chkId, ids) {
+    const show = $(chkId).checked;
+    ids.forEach((id) => { $(id).type = show ? "text" : "password"; });
+  }
+
+  const EYE_OPEN = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>';
+  const EYE_OFF = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"/><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"/><path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61"/><line x1="2" x2="22" y1="2" y2="22"/></svg>';
+
+  function togglePwEye(inputId, btn) {
+    const inp = $(inputId);
+    const show = inp.type === "password";
+    inp.type = show ? "text" : "password";
+    btn.innerHTML = show ? EYE_OFF : EYE_OPEN;
+    btn.setAttribute("aria-label", show ? "Hide password" : "Show password");
+  }
+
+  function padTime(el, max) {
+    let v = parseInt(el.value, 10);
+    if (isNaN(v) || v < 0) v = 0;
+    if (v > max) v = max;
+    el.value = String(v).padStart(2, "0");
+  }
+
+  function padHour12(el) {
+    let v = parseInt(el.value, 10);
+    if (isNaN(v) || v < 1) v = 12;
+    if (v > 12) v = 12;
+    el.value = String(v).padStart(2, "0");
+  }
+
+  function to24Hour(hour12, ampm) {
+    let h = parseInt(hour12, 10);
+    if (isNaN(h) || h < 1 || h > 12) h = 12;
+    if (ampm === "AM") return h === 12 ? 0 : h;
+    return h === 12 ? 12 : h + 12;
+  }
+
+  function checkStrength(pw) {
+    if (!pw) return { text: `Enter a password (minimum ${state.minPwLen} characters).`, color: "#71717a", ok: false };
+    if (pw.length < state.minPwLen) {
+      const need = state.minPwLen - pw.length;
+      return { text: `Too short — add ${need} more character${need === 1 ? "" : "s"} (minimum ${state.minPwLen}).`, color: "#8f3232", ok: false };
+    }
+    const classes = [/[a-z]/, /[A-Z]/, /\d/, /[^A-Za-z0-9]/].filter((r) => r.test(pw)).length;
+    const score = classes + (pw.length >= 16 ? 1 : 0);
+    if (score <= 2) return { text: "Strength: Fair — mix uppercase, numbers, or symbols for stronger protection.", color: "#9a6700", ok: true };
+    if (score === 3) return { text: "Strength: Good.", color: "#3b6e1c", ok: true };
+    return { text: "Strength: Strong.", color: "#2e6b1e", ok: true };
+  }
+
+  function getSelectedMode() {
+    const r = document.querySelector('input[name="mode"]:checked');
+    return r ? r.value : "copy";
+  }
+
+  function collectTransferPayload() {
+    return {
+      source: $("src-input").value.trim(),
+      destination: $("dst-input").value.trim(),
+      mode: getSelectedMode(),
+      conflict: $("conflict-select").value,
+      repeat: $("sched-repeat").value,
+      protect: $("protect-chk").checked,
+      password_mode: $("pw-mode-select").value,
+      level: $("level-select").value,
+      password: $("pw-input").value,
+      confirm: $("pw-confirm-input").value,
+      date: $("sched-date").value,
+      hour: String(to24Hour($("sched-hour").value, $("sched-ampm").value)),
+      minute: $("sched-min").value,
+    };
+  }
+
+  function updateProtectionUI() {
+    const prot = $("protect-chk").checked;
+    const pwMode = $("pw-mode-select").value;
+    let pwOk = true, blockMsg = "";
+
+    $("conflict-row").classList.toggle("hidden", prot);
+    $("pw-mode-select").disabled = !prot;
+    $("level-select").disabled = !prot;
+
+    if (prot) {
+      if (!state.hasPy7zr) {
+        pwOk = false; blockMsg = "py7zr is not installed (run: pip install py7zr).";
+      }
+      if (pwMode === "default") {
+        $("def-pw-bar").classList.remove("hidden");
+        $("custom-pw-wrap").classList.add("hidden");
+        if (state.hasDefPw) {
+          $("def-pw-bar").className = "status-inline ok";
+          $("def-pw-status-txt").textContent = "✔ Using saved default password from Settings.";
+          $("btn-go-settings").textContent = "Manage in Settings";
+        } else {
+          $("def-pw-bar").className = "status-inline warn";
+          $("def-pw-status-txt").textContent = "⚠ No default password saved in Settings yet.";
+          $("btn-go-settings").textContent = "Set Default Password...";
+          if (pwOk) { pwOk = false; blockMsg = "Set a default password in Settings or choose a transfer password."; }
+        }
+      } else {
+        $("def-pw-bar").classList.add("hidden");
+        $("custom-pw-wrap").classList.remove("hidden");
+        const pw = $("pw-input").value, cf = $("pw-confirm-input").value;
+        const st = checkStrength(pw);
+        let hint = st.text, color = st.color;
+        if (st.ok && cf && pw !== cf) {
+          hint = "Passwords do not match."; color = "#8f3232";
+        } else if (st.ok && !cf) {
+          hint = `${st.text} Confirm password to continue.`;
+        }
+        $("pw-hint").textContent = hint;
+        $("pw-hint").style.color = color;
+        if (pwOk && (!st.ok || pw !== cf)) {
+          pwOk = false;
+          blockMsg = !st.ok ? `Enter a password of at least ${state.minPwLen} characters.` : "Passwords do not match.";
+        }
+      }
+    } else {
+      $("def-pw-bar").classList.add("hidden");
+      $("custom-pw-wrap").classList.add("hidden");
+    }
+
+    $("btn-run").disabled = state.running || !pwOk;
+    $("btn-stop").disabled = !state.running;
+    $("btn-schedule").disabled = !pwOk;
+    $("block-hint").textContent = pwOk ? "" : blockMsg;
+  }
+
+  function updateSettingsPwUI() {
+    const status = $("set-pw-status");
+    if (state.hasDefPw) {
+      status.className = "status-inline ok";
+      status.textContent = `✔ Default password is saved (${state.dpapi ? "encrypted with Windows DPAPI" : "session memory only"}).`;
+      $("btn-clear-def-pw").disabled = false;
+    } else {
+      status.className = "status-inline";
+      status.style.color = "#71717a";
+      status.textContent = "No default password is saved.";
+      $("btn-clear-def-pw").disabled = true;
+    }
+    const pw = $("set-pw").value, cf = $("set-pw-confirm").value;
+    const st = checkStrength(pw);
+    let hint = st.text, color = st.color, canSave = false;
+    if (st.ok && cf && pw !== cf) {
+      hint = "Passwords do not match."; color = "#8f3232";
+    } else if (st.ok && !cf) {
+      hint = `${st.text} Confirm password to save.`;
+    } else {
+      canSave = st.ok && pw === cf;
+    }
+    $("set-pw-hint").textContent = hint;
+    $("set-pw-hint").style.color = color;
+    $("btn-save-def-pw").disabled = !canSave;
+  }
+
+  function updateRestorePwUI() {
+    const chk = $("res-use-def");
+    if (!state.hasDefPw && chk.checked) chk.checked = false;
+    chk.disabled = !state.hasDefPw;
+    const locked = chk.checked && state.hasDefPw;
+    $("res-pw").disabled = locked;
+    $("res-show-chk").disabled = locked;
+  }
+
+  function applyScheduleInfo(s) {
+    const el = $("sched-label");
+    el.textContent = s.text;
+    el.className = "sched-text " + (s.tone || "");
+  }
+
+  function applyStorageInfo(st) {
+    $("footer-log-path").textContent = "Active audit log: " + st.active_csv_path;
+    $("st-root-dir").textContent = st.audit_logs_dir;
+    $("st-week-dir").textContent = st.current_week_dir;
+    $("st-csv-name").textContent = st.active_csv_name;
+    $("st-anchor").textContent = st.anchor_text;
+  }
+
+  function populateSelect(id, items, selected) {
+    const sel = $(id);
+    sel.innerHTML = "";
+    items.forEach((it) => {
+      const opt = document.createElement("option");
+      if (typeof it === "string") { opt.value = it; opt.textContent = it; }
+      else { opt.value = it.value; opt.textContent = it.label; }
+      sel.appendChild(opt);
+    });
+    if (selected !== undefined) sel.value = selected;
+  }
+
+  async function browseFolder(targetId) {
+    const p = await api().pick_folder($(targetId).value.trim());
+    if (p) $(targetId).value = p;
+  }
+  async function browseArchive() {
+    const p = await api().pick_archive($("res-arc").value.trim());
+    if (p) $("res-arc").value = p;
+  }
+
+  async function onRunNow() {
+    const payload = collectTransferPayload();
+    if (payload.mode === "move") {
+      const note = payload.protect
+        ? "Move will REMOVE originals from the source folder AFTER the encrypted archive is created and verified.\n\nContinue?"
+        : "Move will REMOVE the files from the source folder.\n\nContinue?";
+      if (!(await confirmModal("Confirm Move", note, "Start Move"))) return;
+    }
+    const res = await api().run_now(payload);
+    if (!res.ok) toast(res.error, "error");
+  }
+
+  async function onStopRun() { await api().stop_run(); }
+
+  async function onSchedule() {
+    const payload = collectTransferPayload();
+    if (payload.mode === "move") {
+      if (!(await confirmModal("Confirm Scheduled Move", "This job will MOVE (remove) files from the source folder when it runs.\n\nSchedule it?", "Schedule"))) return;
+    }
+    const res = await api().schedule_transfer(payload);
+    if (!res.ok) { toast(res.error, "error"); return; }
+    applyScheduleInfo(res.schedule);
+    toast("Transfer scheduled.", "ok");
+    refreshLog();
+  }
+
+  async function onCancelSchedule() {
+    const res = await api().cancel_schedule();
+    if (!res.ok) { toast(res.error, "error"); return; }
+    applyScheduleInfo(res.schedule);
+    toast("Schedule cancelled.");
+    refreshLog();
+  }
+
+  async function onRestore() {
+    if (state.restoring) return;
+    const payload = {
+      archive: $("res-arc").value.trim(),
+      use_default: $("res-use-def").checked,
+      password: $("res-pw").value,
+      output_dir: $("res-out").value.trim(),
+    };
+    const res = await api().start_restore(payload);
+    if (!res.ok) { toast(res.error, "error"); return; }
+    state.restoring = true;
+    $("btn-restore").disabled = true;
+    $("res-progress-fill").style.width = "0%";
+    $("res-status").textContent = "Starting restore...";
+  }
+
+  async function onSaveDefaultPw() {
+    const res = await api().save_default_password($("set-pw").value, $("set-pw-confirm").value);
+    if (!res.ok) { toast(res.error, "error"); return; }
+    state.hasDefPw = true;
+    $("set-pw").value = "";
+    $("set-pw-confirm").value = "";
+    $("set-pw").type = "password";
+    $("set-pw-confirm").type = "password";
+    document.querySelectorAll("#tab-settings .pw-eye-btn").forEach((b) => {
+      b.innerHTML = EYE_OPEN;
+      b.setAttribute("aria-label", "Show password");
+    });
+    updateSettingsPwUI(); updateProtectionUI(); updateRestorePwUI();
+    toast("Default Protection password saved.", "ok");
+  }
+
+  async function onClearDefaultPw() {
+    const ok = await confirmModal(
+      "Clear Default Password",
+      "Clear the saved default password?\n\nAny already-scheduled transfer keeps its own encrypted snapshot and will still run.",
+      "Clear Password"
+    );
+    if (!ok) return;
+    await api().clear_default_password();
+    state.hasDefPw = false;
+    updateSettingsPwUI(); updateProtectionUI(); updateRestorePwUI();
+    toast("Default password cleared.");
+  }
+
+  let logTimer = null;
+  function debouncedLogRefresh() { clearTimeout(logTimer); logTimer = setTimeout(refreshLog, 160); }
+  function clearLogSearch() { $("log-search").value = ""; refreshLog(); }
+
+  async function refreshLog() {
+    if (!api()) return;
+    const week = $("week-select").value;
+    const mode = $("show-select").value;
+    const q = $("log-search").value;
+    const data = await api().get_log_rows(week, mode, q);
+
+    const cur = $("week-select").value;
+    populateSelect("week-select", data.weeks, data.weeks.includes(cur) ? cur : data.active_week);
+
+    const sum = $("log-summary");
+    sum.className = "summary-banner " + (data.summary.has_run ? data.summary.status : "");
+    sum.innerHTML = `<b>${esc(data.summary.text)}</b>` +
+      (data.summary.details ? `<div style="margin-top:2px;">${esc(data.summary.details)}</div>` : "");
+
+    state.rowCache = data.rows;
+    const tbody = $("log-tbody");
+    tbody.innerHTML = data.rows.map((r, idx) => {
+      const st = r["Status"] || "";
+      return `<tr class="st-${esc(st)}" onclick="showRowDetails(${idx})">
+        <td class="nw">${esc(r["Date"])} ${esc(r["Time"])}</td>
+        <td class="nw">${esc(r["What Happened"])}</td>
+        <td class="nw"><span class="badge ${esc(st)}">${esc(st)}</span></td>
+        <td class="nw">${esc(r["Method"])}</td>
+        <td class="nw">${esc(r["Triggered By"])}</td>
+        <td>${esc(r["File / Folder"])}</td>
+        <td>${esc(r["From"])}</td>
+        <td>${esc(r["To"])}</td>
+        <td class="nw">${esc(r["Size"])}</td>
+        <td>${esc(r["Details"])}</td>
+      </tr>`;
+    }).join("");
+
+    const extra = data.matched > 2000 ? " (newest 2,000 shown)" : "";
+    $("log-count").textContent = `Showing ${data.shown} of ${data.total} entries${extra}`;
+  }
+
+  function showRowDetails(idx) {
+    const row = state.rowCache[idx];
+    if (!row) return;
+    const html = '<div class="detail-grid">' + state.logFields.map((f) =>
+      `<div class="dk">${esc(f)}</div><div class="dv">${esc(row[f] || "")}</div>`
+    ).join("") + "</div>";
+    showModal("Log entry details", html, [
+      {
+        label: "Copy details",
+        close: false,
+        onClick: () => {
+          const txt = state.logFields.map((f) => `${f}: ${row[f] || ""}`).join("\n");
+          navigator.clipboard?.writeText(txt).then(() => toast("Copied log entry.", "ok"));
+        },
+      },
+      { label: "Close", cls: "btn-primary" },
+    ]);
+  }
+
+  async function onExportReport() {
+    const res = await api().export_report($("week-select").value);
+    if (!res.ok) toast(res.error, "error");
+    else toast("HTML report opened in your browser.", "ok");
+  }
+
+  async function onOpenTarget(target) {
+    const res = await api().open_target(target, $("week-select").value);
+    if (!res.ok) toast(res.error, "error");
+  }
+
+  // Push events from Python
+  window.__onEvent = (ev) => {
+    const { type, data } = ev;
+    if (type === "transfer_start") {
+      state.running = true;
+      $("progress-fill").style.width = "0%";
+      $("status-text").textContent = `Transfer started (${data.trigger})...`;
+      updateProtectionUI();
+    } else if (type === "transfer_progress") {
+      const total = Math.max(data.total || 1, 1);
+      const pct = Math.min(100, Math.round((data.done / total) * 100));
+      $("progress-fill").style.width = pct + "%";
+      if (data.name) $("status-text").textContent = `[${Math.min(data.done + 1, total)}/${total}] ${data.name}`;
+    } else if (type === "transfer_done") {
+      state.running = false;
+      $("progress-fill").style.width = "100%";
+      $("status-text").textContent = data.line;
+      updateProtectionUI();
+      refreshLog();
+      toast(`Transfer ${data.status}`, data.status === "OK" ? "ok" : (data.status === "FAILED" ? "error" : ""));
+    } else if (type === "restore_progress") {
+      const total = Math.max(data.total || 1, 1);
+      $("res-progress-fill").style.width = Math.min(100, Math.round((data.done / total) * 100)) + "%";
+      if (data.name) $("res-status").textContent = data.name;
+    } else if (type === "restore_done") {
+      state.restoring = false;
+      $("btn-restore").disabled = false;
+      $("res-progress-fill").style.width = data.status === "OK" ? "100%" : "0%";
+      $("res-status").textContent = `${data.status} - ${data.summary}`;
+      refreshLog();
+      toast(data.summary, data.status === "OK" ? "ok" : "error");
+    } else if (type === "schedule_update") {
+      applyScheduleInfo(data);
+    } else if (type === "status") {
+      $("status-text").textContent = data;
+    } else if (type === "warn") {
+      const el = $("footer-warn");
+      el.textContent = data;
+      el.style.display = data ? "block" : "none";
+    } else if (type === "week_rolled") {
+      applyStorageInfo(data.storage);
+      populateSelect("week-select", data.weeks, data.storage.current_week_label);
+      refreshLog();
+    }
+  };
+
+  async function initApp() {
+    const s = await api().get_initial_state();
+    state.minPwLen = s.min_password_len;
+    state.hasPy7zr = s.has_py7zr;
+    state.dpapi = s.dpapi_available;
+    state.hasDefPw = s.has_default_password;
+    state.running = s.running;
+    state.restoring = s.restoring;
+    state.logFields = s.choices.log_fields;
+    state.allWeeksLabel = s.all_weeks_label;
+
+    $("sb-version").textContent = "v" + s.version;
+    populateSelect("conflict-select", s.choices.conflicts, s.form.conflict);
+    populateSelect("level-select", s.choices.levels, s.form.level);
+    populateSelect("sched-repeat", s.choices.repeats, s.form.repeat);
+    populateSelect("pw-mode-select", s.choices.pw_modes, s.form.password_mode);
+    populateSelect("week-select", s.weeks, s.storage.current_week_label);
+
+    $("src-input").value = s.form.source;
+    $("dst-input").value = s.form.destination;
+    $("protect-chk").checked = !!s.form.protect;
+    const modeRadio = document.querySelector(`input[name="mode"][value="${s.form.mode}"]`);
+    if (modeRadio) modeRadio.checked = true;
+
+    const h24 = parseInt(s.default_hour, 10);
+    $("sched-date").value = s.default_date;
+    $("sched-hour").value = String((h24 % 12) || 12).padStart(2, "0");
+    $("sched-min").value = s.default_min;
+    $("sched-ampm").value = h24 >= 12 ? "PM" : "AM";
+    $("status-text").textContent = s.status_text;
+
+    $("dpapi-note").textContent = s.dpapi_available
+      ? "Stored encrypted with Windows DPAPI (readable only by this Windows user on this PC)."
+      : "Non-Windows system: stored in memory for this session only (must be re-entered after restart).";
+
+    applyScheduleInfo(s.schedule);
+    applyStorageInfo(s.storage);
+    updateSettingsPwUI();
+    updateProtectionUI();
+    updateRestorePwUI();
+    refreshLog();
+  }
+
+  window.addEventListener("pywebviewready", initApp);
+</script>
+</body>
+</html>
