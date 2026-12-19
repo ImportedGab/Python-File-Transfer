@@ -835,6 +835,8 @@ def _is_bad_password_error(e: Exception) -> bool:
         return True
     if any(k in msg for k in ("password", "corrupt", "crc", "header", "decrypt", "lzma", "padding")):
         return True
+    if isinstance(e, TypeError) and "unknown field" in msg:
+        return True
     return False
 
 
