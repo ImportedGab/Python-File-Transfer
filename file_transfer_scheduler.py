@@ -365,13 +365,13 @@ def dpapi_decrypt(b64_blob: str):
 # Audit log (weekly rolling folders inside Audit Logs/)
 # --------------------------------------------------------------------------- #
 class AuditLog:
-    """Append-only daily CSV audit logs grouped into 7-day rolling folders under Audit Logs/.
-    - Active week folder: Audit Logs/<Mon D - D, YYYY>/
-    - Daily CSV file    : <Mon D> - audit_log.csv  (e.g. 'Dec 19 - audit_log.csv', 'Dec 20 - audit_log.csv')
-    - Weekly HTML report: <Mon D - D, YYYY> - audit_report.html
-    - Weekly Excel file : <Mon D - D, YYYY> - audit_log.xlsx
-    - Automatically rolls over at midnight (new daily CSV) and every 7 days (new week folder).
-    - Queues writes per file path if a CSV is locked (e.g. open in Excel)."""
+    """Append-only daily CSV audit logs (stored under raw_csv/) with styled daily & weekly
+    Excel (.xlsx) workbooks and weekly HTML reports grouped into 7-day rolling folders.
+    - Active week folder : Audit Logs/<Mon D - D, YYYY>/
+    - Daily Excel file   : <Mon D> - audit_log.xlsx
+    - Weekly Excel file  : <Mon D - D, YYYY> - audit_log.xlsx
+    - Weekly HTML report : <Mon D - D, YYYY> - audit_report.html
+    - Raw daily CSV      : raw_csv/<Mon D> - audit_log.csv (append-only, never locked by .xlsx)"""
 
     def __init__(self, root_dir: str, anchor_date: date):
         self.root_dir = root_dir
@@ -390,6 +390,7 @@ class AuditLog:
         self.current_week_label = ""
         self.current_week_dir = ""
         self.path = ""
+        self.daily_excel_path = ""
         self.report_path = ""
 
         with self._lock:
@@ -403,28 +404,44 @@ class AuditLog:
         label = format_week_folder_name(w_start, w_end)
         day_prefix = format_date_prefix(for_date)
         w_dir = os.path.join(self.root_dir, label)
-        csv_path = os.path.join(w_dir, f"{day_prefix} - audit_log.csv")
+        raw_dir = os.path.join(w_dir, "raw_csv")
+        csv_path = os.path.join(raw_dir, f"{day_prefix} - audit_log.csv")
+        daily_xlsx_path = os.path.join(w_dir, f"{day_prefix} - audit_log.xlsx")
         rep_path = os.path.join(w_dir, f"{label} - audit_report.html")
-        return label, w_dir, csv_path, rep_path
+        return label, w_dir, raw_dir, csv_path, daily_xlsx_path, rep_path
 
     def _ensure_current_period_locked(self, migrate_legacy: bool = False) -> bool:
-        """Ensure today's weekly folder and daily CSV path are active; returns True on day/week rollover."""
+        """Ensure today's weekly folder, raw_csv subfolder, and active paths exist."""
         today = date.today()
-        label, w_dir, csv_path, rep_path = self._compute_period_paths(today)
+        label, w_dir, raw_dir, csv_path, daily_xlsx_path, rep_path = self._compute_period_paths(today)
         changed = (today != self.current_day_date) or (label != self.current_week_label)
-        if not changed and os.path.isdir(w_dir):
+        if not changed and os.path.isdir(raw_dir):
             return False
-        os.makedirs(w_dir, exist_ok=True)
+        os.makedirs(raw_dir, exist_ok=True)
         self.current_day_date = today
         self.current_week_label = label
         self.current_week_dir = w_dir
         self.path = csv_path
+        self.daily_excel_path = daily_xlsx_path
         self.report_path = rep_path
 
+        self._migrate_week_csvs_locked(w_dir, raw_dir)
         if migrate_legacy:
             self._migrate_legacy_root_files_locked()
         self._archive_old_format(self.path)
         return changed
+
+    def _migrate_week_csvs_locked(self, w_dir: str, raw_dir: str):
+        """Move any existing daily .csv files in the week folder into raw_csv/ so only styled .xlsx files sit on top."""
+        try:
+            for name in os.listdir(w_dir):
+                if name.lower().endswith(".csv"):
+                    src = os.path.join(w_dir, name)
+                    dst = os.path.join(raw_dir, name)
+                    if os.path.isfile(src) and not os.path.exists(dst):
+                        shutil.move(src, dst)
+        except OSError:
+            pass
 
     def _migrate_legacy_root_files_locked(self):
         """One-time move of v1.3 root audit_log.csv / audit_report.html into the active weekly folder."""
@@ -523,13 +540,13 @@ class AuditLog:
             self._ensure_current_period_locked()
             return self.list_weeks_unlocked()
 
-    def _csv_sort_key(self, folder: str, filename: str):
+    def _csv_sort_key(self, week_dir: str, full_path: str):
         """Sort daily CSVs chronologically across single-digit days and month/year boundaries."""
-        full = os.path.join(folder, filename)
+        filename = os.path.basename(full_path)
         m = re.match(r"^([A-Za-z]{3})\s+(\d{1,2})\s*-", filename)
         if m:
             mon_low, day_num = m.group(1).lower(), int(m.group(2))
-            w_start = parse_week_folder_start(os.path.basename(folder))
+            w_start = parse_week_folder_start(os.path.basename(week_dir))
             if w_start is not None:
                 for offset in range(7):
                     cand = w_start + timedelta(days=offset)
@@ -542,23 +559,29 @@ class AuditLog:
             except ValueError:
                 pass
         try:
-            return (0, int(os.path.getmtime(full)), filename)
+            return (0, int(os.path.getmtime(full_path)), filename)
         except OSError:
             return (0, 0, filename)
 
-    def _csv_files_in_dir(self, folder: str):
-        if not os.path.isdir(folder):
+    def _csv_files_in_dir(self, week_dir: str):
+        """Find daily CSVs in raw_csv/ (and directly in week_dir for any un-migrated older weeks)."""
+        if not os.path.isdir(week_dir):
             return []
         found = []
-        try:
-            for name in os.listdir(folder):
-                low = name.lower()
-                if low.endswith(".csv") and "_old_" not in low:
-                    found.append(name)
-        except OSError:
-            pass
-        found.sort(key=lambda fn: self._csv_sort_key(folder, fn))
-        return [os.path.join(folder, fn) for fn in found]
+        seen_names = set()
+        for search_dir in (os.path.join(week_dir, "raw_csv"), week_dir):
+            if not os.path.isdir(search_dir):
+                continue
+            try:
+                for name in os.listdir(search_dir):
+                    low = name.lower()
+                    if low.endswith(".csv") and "_old_" not in low and low not in seen_names:
+                        seen_names.add(low)
+                        found.append(os.path.join(search_dir, name))
+            except OSError:
+                pass
+        found.sort(key=lambda p: self._csv_sort_key(week_dir, p))
+        return found
 
     def get_week_dir(self, week_label: str) -> str:
         if not week_label or week_label == ALL_WEEKS_LABEL:
@@ -566,7 +589,7 @@ class AuditLog:
         return os.path.join(self.root_dir, week_label)
 
     def get_week_csv_path(self, week_label: str) -> str:
-        """Return today's CSV for the active week, or the latest daily CSV for a past week."""
+        """Return today's raw CSV for the active week, or the latest daily CSV for a past week."""
         if not week_label or week_label == ALL_WEEKS_LABEL or week_label == self.current_week_label:
             return self.path
         w_dir = os.path.join(self.root_dir, week_label)
@@ -575,7 +598,7 @@ class AuditLog:
             return csvs[-1]
         d = parse_week_folder_start(week_label)
         prefix = format_date_prefix(d) if d else week_label
-        return os.path.join(w_dir, f"{prefix} - audit_log.csv")
+        return os.path.join(w_dir, "raw_csv", f"{prefix} - audit_log.csv")
 
     def get_week_report_path(self, week_label: str) -> str:
         if not week_label or week_label == ALL_WEEKS_LABEL:
@@ -591,12 +614,49 @@ class AuditLog:
         w_dir = os.path.join(self.root_dir, week_label)
         return os.path.join(w_dir, f"{week_label} - audit_log.xlsx")
 
-    def export_excel(self, week_label: str = ""):
-        """Generate/refresh the styled .xlsx audit workbook. Returns (ok, path_or_error)."""
+    def get_daily_excel_path_for_csv(self, csv_path: str) -> str:
+        """Map raw_csv/<Mon D> - audit_log.csv -> <Week Folder>/<Mon D> - audit_log.xlsx."""
+        parent = os.path.dirname(csv_path)
+        w_dir = os.path.dirname(parent) if os.path.basename(parent).lower() == "raw_csv" else parent
+        stem = os.path.splitext(os.path.basename(csv_path))[0]
+        return os.path.join(w_dir, f"{stem}.xlsx")
+
+    def read_day(self, csv_path: str = ""):
+        """Read all rows for a single daily CSV plus any queued writes for that day."""
+        target = csv_path or self.path
+        target_norm = os.path.normcase(os.path.abspath(target))
+        rows = []
+        with self._lock:
+            rows.extend(self._read_csv_file(target))
+            for p, r in self._pending:
+                if os.path.normcase(os.path.abspath(p)) == target_norm:
+                    rows.append(dict(r))
+        return rows
+
+    def export_daily_excel(self, csv_path: str = ""):
+        """Generate/refresh a styled daily .xlsx workbook. Returns (ok, path_or_error)."""
+        if not HAS_OPENPYXL:
+            return False, "The openpyxl library is not installed (run: pip install openpyxl)."
+        self.flush()
+        target_csv = csv_path or self.path
+        rows = self.read_day(target_csv)
+        xlsx_path = self.get_daily_excel_path_for_csv(target_csv)
+        ok, err = build_audit_excel(rows, xlsx_path)
+        return (True, xlsx_path) if ok else (False, err)
+
+    def export_excel(self, week_label: str = "", include_daily: bool = True):
+        """Generate/refresh the styled weekly .xlsx (and optionally every daily .xlsx in that week)."""
         if not HAS_OPENPYXL:
             return False, "The openpyxl library is not installed (run: pip install openpyxl)."
         self.flush()
         target_week = week_label or self.current_week_label
+
+        if include_daily and target_week != ALL_WEEKS_LABEL:
+            w_dir = os.path.join(self.root_dir, target_week)
+            for csv_path in self._csv_files_in_dir(w_dir):
+                day_rows = self.read_day(csv_path)
+                build_audit_excel(day_rows, self.get_daily_excel_path_for_csv(csv_path))
+
         rows = self.read_week(target_week)
         xlsx_path = self.get_week_excel_path(target_week)
         ok, err = build_audit_excel(rows, xlsx_path)
@@ -623,10 +683,11 @@ class AuditLog:
                 rows.extend(dict(r) for _, r in self._pending)
             else:
                 w_dir = os.path.normcase(os.path.abspath(os.path.join(self.root_dir, week_label)))
+                raw_dir = os.path.normcase(os.path.abspath(os.path.join(w_dir, "raw_csv")))
                 for csv_path in self._csv_files_in_dir(os.path.join(self.root_dir, week_label)):
                     rows.extend(self._read_csv_file(csv_path))
                 for p, r in self._pending:
-                    if os.path.normcase(os.path.abspath(os.path.dirname(p))) == w_dir:
+                    if os.path.normcase(os.path.abspath(os.path.dirname(p))) in (w_dir, raw_dir):
                         rows.append(dict(r))
         return rows
 
@@ -657,7 +718,6 @@ class AuditLog:
             items.append(((1, d.toordinal(), active) if d else (0, 0, active), active))
         items.sort(key=lambda x: x[0], reverse=True)
         return [name for _, name in items]
-
 
 # --------------------------------------------------------------------------- #
 # Transfer & Restore engine
@@ -1619,16 +1679,20 @@ class App(tk.Tk):
         self._save_settings()
 
         self.log.write(EV_OPENED, OK,
-                       details=f"The program started (version {APP_VERSION}). "
-                               f"Active audit log: {self.log.path}")
+                        details=f"The program started (version {APP_VERSION}). "
+                            f"Active audit log: {self.log.path}")
         if self._missed:
             job, when = self._missed
             self.log.write(EV_SCHED_MISSED, FAILED, trigger=BY_SCHEDULE, method=method_label(job.get("mode")),
-                           source=job.get("source", ""), destination=job.get("destination", ""),
-                           details=f"The program was closed at the scheduled time "
-                                   f"({when.strftime(NICE_DT)}), so this transfer did not run.")
+                            source=job.get("source", ""), destination=job.get("destination", ""),
+                            details=f"The program was closed at the scheduled time "
+                                f"({when.strftime(NICE_DT)}), so this transfer did not run.")
         self._refresh_week_choices(select_current=True)
         self.refresh_log()
+        threading.Thread(
+            target=lambda: self._refresh_excel_quietly(include_all_days=True),
+            daemon=True,
+        ).start()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(150, self._poll_queue)
         self.after(1000, self._tick)
@@ -1914,12 +1978,13 @@ class App(tk.Tk):
         b = ttk.Frame(p)
         b.pack(fill="x", pady=(8, 0))
         ttk.Button(b, text="Refresh", command=self._refresh_all_log_views).pack(side="left")
-        ttk.Button(b, text="📄  Export Report (HTML)", command=self.export_report).pack(side="left", padx=6)
-        ttk.Button(b, text="📊  Open Excel (.xlsx)", command=self._open_selected_excel).pack(side="left")
-        ttk.Button(b, text="Open Raw CSV", command=self._open_selected_csv).pack(side="left", padx=6)
-        ttk.Button(b, text="Open Week Folder", command=self._open_selected_week_folder).pack(side="left")
-        ttk.Label(b, text="Tip: double-click any row for full details · scroll right for more columns",
-                  foreground="#777").pack(side="right")
+        ttk.Button(b, text="📄  HTML Report", command=self.export_report).pack(side="left", padx=6)
+        ttk.Button(b, text="📊  Weekly Excel", command=self._open_selected_excel).pack(side="left")
+        ttk.Button(b, text="📅  Daily Excel", command=self._open_selected_daily_excel).pack(side="left", padx=6)
+        ttk.Button(b, text="Raw CSV", command=self._open_selected_csv).pack(side="left")
+        ttk.Button(b, text="Week Folder", command=self._open_selected_week_folder).pack(side="left", padx=6)
+        ttk.Label(b, text="Tip: double-click any row for full details",
+                    foreground="#777").pack(side="right")
 
     def _build_settings_tab(self, p):
         # Default Protection Password section
@@ -2148,13 +2213,14 @@ class App(tk.Tk):
             self.res_show_cb.config(state="normal")
 
     def _update_storage_labels(self):
-        self.footer_log_label.config(text=f"Active audit log: {self.log.path}")
+        self.footer_log_label.config(text=f"Active audit log: {self.log.daily_excel_path}")
         self.st_root_lbl.config(text=AUDIT_LOGS_DIR)
         self.st_week_lbl.config(text=self.log.current_week_dir)
-        self.st_csv_lbl.config(text=os.path.basename(self.log.path))
+        self.st_csv_lbl.config(
+            text=f"{os.path.basename(self.log.daily_excel_path)}  (raw: raw_csv\\{os.path.basename(self.log.path)})")
         self.st_anchor_lbl.config(
             text=f"Anchored to {self._audit_week_anchor.strftime('%b %d, %Y')} · "
-                 f"7-day inclusive folders (auto-rollover)")
+                    f"7-day inclusive folders (auto-rollover)")
 
     def _open_path(self, path):
         if not os.path.exists(path):
@@ -2445,10 +2511,14 @@ class App(tk.Tk):
         self.status_label.config(text=f"Transfer started ({trigger})...")
         threading.Thread(target=self._worker, args=(job, trigger, password), daemon=True).start()
 
-    def _refresh_excel_quietly(self):
-        """Keep the week's .xlsx up to date. A failure here must NEVER affect a transfer or restore."""
+    def _refresh_excel_quietly(self, include_all_days: bool = False):
+        """Keep today's daily .xlsx and the week's .xlsx up to date without ever blocking transfers."""
         try:
-            self.log.export_excel(self.log.current_week_label)
+            if include_all_days:
+                self.log.export_excel(self.log.current_week_label, include_daily=True)
+            else:
+                self.log.export_daily_excel()
+                self.log.export_excel(self.log.current_week_label, include_daily=False)
         except Exception:
             pass
 
@@ -2682,6 +2752,19 @@ class App(tk.Tk):
             return
         self._open_path(res)
 
+    def _open_selected_daily_excel(self):
+        week = self.week_var.get() or self.log.current_week_label
+        csv_path = self.log.get_week_csv_path(week)
+        try:
+            ok, res = self.log.export_daily_excel(csv_path)
+        except Exception as e:
+            messagebox.showerror(APP_NAME, f"Could not create the daily Excel workbook.\n\n{explain_error(e)}")
+            return
+        if not ok:
+            messagebox.showwarning(APP_NAME, res)
+            return
+        self._open_path(res)
+
     def _open_selected_csv(self):
         week = self.week_var.get() or self.log.current_week_label
         if week == ALL_WEEKS_LABEL:
@@ -2719,6 +2802,7 @@ class App(tk.Tk):
             return
         self._save_settings()
         self.log.write(EV_CLOSED, OK, details="The program was closed by the user.")
+        self._refresh_excel_quietly()
         self.destroy()
 
 
