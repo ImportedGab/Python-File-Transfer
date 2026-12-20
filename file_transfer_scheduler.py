@@ -1,11 +1,12 @@
 """
-Scheduled File Transfer  (v1.4.4)
+Scheduled File Transfer  (v1.4.5)
 =================================
 Copy or Move files/folders from a source folder to a destination folder,
 either right now or at a scheduled date and time — with optional 7z AES-256
-compression & encryption, a built-in Restore tab, a Settings tab for a saved
-default password, weekly Audit Logs folders, and styled daily + weekly Excel
-audit workbooks.
+compression & encryption, Include/Exclude handling for existing encrypted
+archives (.7z, .zip, .rar) with warnings & audit notes, a built-in Restore
+tab, a Settings tab for a saved default password, weekly Audit Logs folders,
+and styled daily + weekly Excel audit workbooks.
 
 - Transfer methods : Copy or Move (protected 7z AES-256 archive or plain files)
 - Run options      : Run Now, or Schedule (date + 12-hour time, optionally repeating)
@@ -37,11 +38,13 @@ import platform
 import queue
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import threading
 import time
 import webbrowser
+import zipfile
 from datetime import date, datetime, timedelta
 from pathlib import Path
 import tkinter as tk
@@ -68,7 +71,7 @@ except ImportError:
     HAS_OPENPYXL = False
 
 APP_NAME = "Scheduled File Transfer"
-APP_VERSION = "1.4.4"
+APP_VERSION = "1.4.5"
 MIN_PASSWORD_LEN = 12
 
 
@@ -105,6 +108,10 @@ EV_ARC_RESTORED = "Archive restored"
 EV_DEF_PW_SAVED = "Default password updated"
 EV_DEF_PW_CLEARED = "Default password cleared"
 
+SEVENZ_SIGNATURE = b"7z\xbc\xaf\x27\x1c"
+RAR4_SIGNATURE = b"Rar!\x1a\x07\x00"
+RAR5_SIGNATURE = b"Rar!\x1a\x07\x01\x00"
+
 FILE_EVENTS = (
     EV_COPY, EV_MOVE, EV_FOLDERS_REMOVED, EV_FOLDER_FAILED,
     EV_ARC_CREATED, EV_ARC_VERIFIED, EV_ARC_RESTORED,
@@ -132,6 +139,15 @@ PW_MODE_CHOICES = {
     "Set password for this transfer": PW_MODE_CUSTOM,
 }
 PW_MODE_LABELS = {v: k for k, v in PW_MODE_CHOICES.items()}
+
+# Existing encrypted archive handling (.7z, .zip, .rar)
+ENC_FILES_INCLUDE = "include"
+ENC_FILES_EXCLUDE = "exclude"
+ENC_FILES_CHOICES = {
+    "Include (bundle inside new archive)": ENC_FILES_INCLUDE,
+    "Exclude (skip & leave in source)": ENC_FILES_EXCLUDE,
+}
+ENC_FILES_LABELS = {v: k for k, v in ENC_FILES_CHOICES.items()}
 
 CONFLICT_CHOICES = {
     "Skip existing files": "skip",
@@ -807,6 +823,168 @@ def new_run_id() -> str:
         return base
 
 
+def _read_rar5_vint(stream):
+    """Decode a RAR5 variable-length integer from a binary stream."""
+    val, shift = 0, 0
+    for _ in range(10):
+        b = stream.read(1)
+        if not b:
+            return 0, False
+        byte = b[0]
+        val |= (byte & 0x7F) << shift
+        if not (byte & 0x80):
+            return val, True
+        shift += 7
+    return 0, False
+
+
+def _read_rar5_vint_buf(buf: bytes, pos: int):
+    """Decode a RAR5 variable-length integer from a bytes buffer."""
+    val, shift, n = 0, 0, len(buf)
+    for _ in range(10):
+        if pos >= n:
+            return 0, pos, False
+        byte = buf[pos]
+        pos += 1
+        val |= (byte & 0x7F) << shift
+        if not (byte & 0x80):
+            return val, pos, True
+        shift += 7
+    return 0, pos, False
+
+
+def _is_encrypted_7z(path: str) -> bool:
+    """Return True if path is a valid 7z archive that requires a password."""
+    try:
+        with open(path, "rb") as f:
+            if f.read(len(SEVENZ_SIGNATURE)) != SEVENZ_SIGNATURE:
+                return False
+    except OSError:
+        return False
+    if not HAS_PY7ZR:
+        return False
+    try:
+        with py7zr.SevenZipFile(path, mode="r") as z:
+            return bool(z.needs_password())
+    except Exception as e:
+        return "password" in type(e).__name__.lower() or "password" in str(e).lower()
+
+
+def _is_encrypted_zip(path: str) -> bool:
+    """Return True if path is a ZIP archive containing at least one encrypted entry."""
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            return any(bool(info.flag_bits & 0x1) for info in zf.infolist())
+    except (OSError, zipfile.BadZipFile):
+        return False
+
+
+def _is_encrypted_rar(path: str) -> bool:
+    """Return True if path is a RAR4 or RAR5 archive with encrypted headers or files."""
+    try:
+        with open(path, "rb") as f:
+            sig = f.read(8)
+            if sig == RAR5_SIGNATURE:
+                for _ in range(5000):
+                    if len(f.read(4)) < 4:
+                        break
+                    head_size, ok = _read_rar5_vint(f)
+                    if not ok or head_size == 0:
+                        break
+                    header_end = f.tell() + head_size
+                    head_type, ok = _read_rar5_vint(f)
+                    if not ok:
+                        break
+                    if head_type == 4:  # Archive encryption header (-hp)
+                        return True
+                    head_flags, ok = _read_rar5_vint(f)
+                    if not ok:
+                        break
+                    extra_size = 0
+                    if head_flags & 0x0001:
+                        extra_size, ok = _read_rar5_vint(f)
+                        if not ok:
+                            break
+                    data_size = 0
+                    if head_flags & 0x0002:
+                        data_size, ok = _read_rar5_vint(f)
+                        if not ok:
+                            break
+                    if head_type == 2 and 0 < extra_size <= head_size:
+                        f.seek(header_end - extra_size)
+                        extra = f.read(extra_size)
+                        pos = 0
+                        while pos < len(extra):
+                            rec_size, pos, ok = _read_rar5_vint_buf(extra, pos)
+                            if not ok or rec_size == 0:
+                                break
+                            rec_end = pos + rec_size
+                            rec_type, pos, ok = _read_rar5_vint_buf(extra, pos)
+                            if not ok:
+                                break
+                            if rec_type == 0x01:  # File encryption record (-p)
+                                return True
+                            pos = rec_end
+                    if head_type == 5:  # End of archive
+                        break
+                    f.seek(header_end + data_size)
+            elif sig[:7] == RAR4_SIGNATURE:
+                f.seek(7)
+                for _ in range(5000):
+                    block_start = f.tell()
+                    hdr = f.read(7)
+                    if len(hdr) < 7:
+                        break
+                    _crc, htype, hflags, hsize = struct.unpack("<HBHH", hdr)
+                    if hsize < 7:
+                        break
+                    if htype == 0x73 and (hflags & 0x0080):  # Encrypted headers (-hp)
+                        return True
+                    if htype == 0x74 and (hflags & 0x0004):  # Encrypted file (-p)
+                        return True
+                    if htype == 0x7B:  # End of archive
+                        break
+                    add_size = 0
+                    if htype == 0x74 or (hflags & 0x8000):
+                        sz_raw = f.read(4)
+                        if len(sz_raw) < 4:
+                            break
+                        add_size = struct.unpack("<I", sz_raw)[0]
+                        if htype == 0x74 and (hflags & 0x0100) and hsize >= 36:
+                            f.seek(block_start + 32)
+                            hi_raw = f.read(4)
+                            if len(hi_raw) == 4:
+                                add_size |= struct.unpack("<I", hi_raw)[0] << 32
+                    f.seek(block_start + hsize + add_size)
+    except OSError:
+        return False
+    return False
+
+
+def get_encrypted_archive_type(path: str) -> str:
+    """Return '.7z', '.zip', or '.rar' if path is a password-protected archive, else ''."""
+    low = path.lower()
+    if low.endswith(".7z") and _is_encrypted_7z(path):
+        return ".7z"
+    if low.endswith(".zip") and _is_encrypted_zip(path):
+        return ".zip"
+    if low.endswith(".rar") and _is_encrypted_rar(path):
+        return ".rar"
+    return ""
+
+
+def _find_encrypted_archives(src: str):
+    """Return relative paths of existing password-protected .7z/.zip/.rar archives inside src."""
+    found = []
+    for root, _dnames, fnames in os.walk(src):
+        rel_root = os.path.relpath(root, src)
+        for name in fnames:
+            rel = name if rel_root == "." else os.path.join(rel_root, name)
+            if get_encrypted_archive_type(os.path.join(src, rel)):
+                found.append(rel)
+    return found
+
+
 def _safe_remove(path: str):
     try:
         if path and os.path.exists(path):
@@ -855,7 +1033,9 @@ def _run_protected_transfer(job: dict, trigger: str, log: AuditLog, on_progress,
     level = job.get("level", "Normal")
     if level not in COMPRESSION_LEVELS:
         level = "Normal"
+    exclude_encrypted = (job.get("encrypted_files", ENC_FILES_INCLUDE) == ENC_FILES_EXCLUDE)
     method = method_label(mode)
+    file_event = EV_COPY if mode == "copy" else EV_MOVE
     verb_past = "copied" if mode == "copy" else "moved"
     verb = "copy" if mode == "copy" else "move"
     run_id = new_run_id()
@@ -908,9 +1088,10 @@ def _run_protected_transfer(job: dict, trigger: str, log: AuditLog, on_progress,
                 pass
     result["total"] = len(files)
 
+    enc_policy_note = ", excluding encrypted archives" if exclude_encrypted else ""
     if len(files) == 0:
         w(EV_START, OK,
-          details=f"Found 0 files to {verb} (protected 7z, AES-256, {level} compression · v{APP_VERSION}).")
+          details=f"Found 0 files to {verb} (protected 7z, AES-256, {level} compression{enc_policy_note} · v{APP_VERSION}).")
         summary = "Nothing to transfer - the source folder has no files."
         w(EV_FINISH, OK, size="0 B", details=summary)
         result.update(status=OK, summary=summary)
@@ -932,7 +1113,7 @@ def _run_protected_transfer(job: dict, trigger: str, log: AuditLog, on_progress,
     final_path, part_path, arc_name = unique_archive_paths(dst)
     w(EV_START, OK,
       details=f"Found {n_files(len(files))} to {verb} into encrypted archive '{arc_name}' "
-              f"(7z, AES-256, {level} compression · v{APP_VERSION}).")
+              f"(7z, AES-256, {level} compression{enc_policy_note} · v{APP_VERSION}).")
 
     filters = [
         {"id": py7zr.FILTER_LZMA2, "preset": COMPRESSION_LEVELS[level]},
@@ -941,6 +1122,8 @@ def _run_protected_transfer(job: dict, trigger: str, log: AuditLog, on_progress,
 
     added_files = []  # list of (rel, full_src_path, size)
     total_orig_bytes = 0
+    nested_enc_count = 0
+    excluded_enc_count = 0
     archive_write_err = None
 
     try:
@@ -957,11 +1140,25 @@ def _run_protected_transfer(job: dict, trigger: str, log: AuditLog, on_progress,
                     with open(s_path, "rb"):
                         pass
                     size = os.path.getsize(s_path)
+                    enc_ext = get_encrypted_archive_type(s_path)
+                    if enc_ext and exclude_encrypted:
+                        result["skipped"] += 1
+                        excluded_enc_count += 1
+                        w(file_event, SKIPPED, rel, fmt_size(size),
+                          f"Excluded by Protection setting (encrypted {enc_ext} archive); "
+                          "left untouched in the source folder.")
+                        continue
                     arc_entry = rel.replace(os.sep, "/")
                     z.write(s_path, arcname=arc_entry)
                     added_files.append((rel, s_path, size))
                     total_orig_bytes += size
-                    w(EV_COPY, OK, rel, fmt_size(size), "Added to the encrypted archive.")
+                    if enc_ext:
+                        nested_enc_count += 1
+                        copy_note = (f"Added to the encrypted archive "
+                                     f"(existing encrypted {enc_ext} — retains its original password).")
+                    else:
+                        copy_note = "Added to the encrypted archive."
+                    w(EV_COPY, OK, rel, fmt_size(size), copy_note)
                 except Exception as e:
                     result["failed"] += 1
                     w(EV_COPY, FAILED, rel, "", f"Could not add this file to the archive. {explain_error(e)}")
@@ -992,6 +1189,16 @@ def _run_protected_transfer(job: dict, trigger: str, log: AuditLog, on_progress,
         w(EV_FINISH, FAILED, size="0 B", details=msg)
         result["failed"] += 1
         result.update(status=FAILED, summary=msg)
+        return result
+
+    # All files in source were excluded encrypted archives -> finish cleanly without creating an empty archive
+    if not added_files and excluded_enc_count > 0 and result["failed"] == 0:
+        _safe_remove(part_path)
+        on_progress(len(files), len(files), "")
+        summary = (f"No new archive created — all {excluded_enc_count} encrypted archive"
+                   f"{'' if excluded_enc_count == 1 else 's'} were excluded and left in the source folder.")
+        w(EV_FINISH, OK, size="0 B", details=summary)
+        result.update(status=OK, summary=summary)
         return result
 
     if not added_files:
@@ -1087,6 +1294,12 @@ def _run_protected_transfer(job: dict, trigger: str, log: AuditLog, on_progress,
     summary = (f"{n_files(result['ok'])} {verb_past} into encrypted archive '{arc_name}' "
                f"({fmt_size(total_orig_bytes) or '0 B'} → {fmt_size(arc_size) or '0 B'}, {ratio_txt}) "
                f"in {fmt_duration(time.time() - t0)}.")
+    if excluded_enc_count:
+        summary += (f" Excluded {excluded_enc_count} encrypted archive"
+                    f"{'' if excluded_enc_count == 1 else 's'} (left in source).")
+    if nested_enc_count:
+        summary += (f" Includes {nested_enc_count} existing encrypted archive"
+                    f"{'' if nested_enc_count == 1 else 's'} (each keeps its original password).")
     if result["failed"]:
         summary += f" {result['failed']} failed - see the FAILED rows for this run."
     status = FAILED if result["failed"] else OK
@@ -1637,8 +1850,8 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title(f"{APP_NAME}  v{APP_VERSION}")
-        self.geometry("1140x840")
-        self.minsize(940, 760)
+        self.geometry("1140x860")
+        self.minsize(940, 780)
 
         self._audit_week_anchor = load_anchor_date_from_settings()
         self.log = AuditLog(AUDIT_LOGS_DIR, self._audit_week_anchor)
@@ -1661,6 +1874,7 @@ class App(tk.Tk):
         self.protect_var = tk.BooleanVar(value=True)
         self.pw_mode_var = tk.StringVar(value=PW_MODE_LABELS[PW_MODE_CUSTOM])
         self.level_var = tk.StringVar(value="Normal")
+        self.enc_files_var = tk.StringVar(value=ENC_FILES_LABELS[ENC_FILES_INCLUDE])
         self.pw_var = tk.StringVar()
         self.pw_confirm_var = tk.StringVar()
         self.show_pw_var = tk.BooleanVar(value=False)
@@ -1803,18 +2017,30 @@ class App(tk.Tk):
             values=list(COMPRESSION_LEVELS), state="readonly", width=14)
         self.level_cb.grid(row=1, column=3, sticky="w", padx=6, pady=(8, 2))
 
-        # Row 2A: Default password info bar (shown when "Use default password" is selected)
+        # Row 2: Existing encrypted archives handling
+        ttk.Label(pr_box, text="Encrypted archives:").grid(row=2, column=0, sticky="w", pady=(6, 2))
+        self.enc_files_cb = ttk.Combobox(
+            pr_box, textvariable=self.enc_files_var,
+            values=list(ENC_FILES_CHOICES), state="readonly", width=34)
+        self.enc_files_cb.grid(row=2, column=1, sticky="w", padx=(6, 12), pady=(6, 2))
+        ttk.Label(
+            pr_box,
+            text="Applies to password-protected .7z, .zip, and .rar files",
+            foreground="#666"
+        ).grid(row=2, column=2, columnspan=3, sticky="w", pady=(6, 2))
+
+        # Row 3: Default password info bar (shown when "Use default password" is selected)
         self.def_pw_bar = ttk.Frame(pr_box)
-        self.def_pw_bar.grid(row=2, column=0, columnspan=5, sticky="ew", pady=(8, 2))
+        self.def_pw_bar.grid(row=3, column=0, columnspan=5, sticky="ew", pady=(8, 2))
         self.def_pw_status_lbl = ttk.Label(self.def_pw_bar, text="")
         self.def_pw_status_lbl.pack(side="left")
         self.btn_go_settings = ttk.Button(
             self.def_pw_bar, text="Open Settings...", command=self._go_to_settings)
         self.btn_go_settings.pack(side="left", padx=(12, 0))
 
-        # Row 2B: Custom password inputs (shown when "Set password for this transfer" is selected)
+        # Row 4: Custom password inputs (shown when "Set password for this transfer" is selected)
         self.custom_pw_frame = ttk.Frame(pr_box)
-        self.custom_pw_frame.grid(row=3, column=0, columnspan=5, sticky="ew", pady=(6, 2))
+        self.custom_pw_frame.grid(row=4, column=0, columnspan=5, sticky="ew", pady=(6, 2))
         self.custom_pw_frame.columnconfigure(1, weight=1)
         self.custom_pw_frame.columnconfigure(3, weight=1)
 
@@ -1835,12 +2061,12 @@ class App(tk.Tk):
         self.pw_hint_label = ttk.Label(self.custom_pw_frame, text="", foreground="#666")
         self.pw_hint_label.grid(row=1, column=0, columnspan=5, sticky="w", pady=(4, 0))
 
-        # No recovery warning
+        # Row 5: No recovery warning
         self.pw_warn_label = ttk.Label(
             pr_box,
             text="⚠ No password recovery: if you lose the password, the archive cannot be opened.",
             foreground="#7a4a00")
-        self.pw_warn_label.grid(row=4, column=0, columnspan=5, sticky="w", pady=(4, 0))
+        self.pw_warn_label.grid(row=5, column=0, columnspan=5, sticky="w", pady=(4, 0))
 
         # Run now
         r = ttk.LabelFrame(p, text="Run now", padding=10)
@@ -2133,6 +2359,9 @@ class App(tk.Tk):
     def _selected_pw_mode(self) -> str:
         return PW_MODE_CHOICES.get(self.pw_mode_var.get(), PW_MODE_CUSTOM)
 
+    def _selected_enc_files_mode(self) -> str:
+        return ENC_FILES_CHOICES.get(self.enc_files_var.get(), ENC_FILES_INCLUDE)
+
     def _resolve_transfer_password(self):
         """Return (password, is_valid, error_message) for the current Transfer tab configuration."""
         if not self.protect_var.get():
@@ -2160,6 +2389,7 @@ class App(tk.Tk):
             self.conflict_cb.grid_remove()
             self.pw_mode_cb.config(state="readonly")
             self.level_cb.config(state="readonly")
+            self.enc_files_cb.config(state="readonly")
 
             if pw_mode == PW_MODE_DEFAULT:
                 self.custom_pw_frame.grid_remove()
@@ -2190,6 +2420,7 @@ class App(tk.Tk):
             self.conflict_cb.grid()
             self.pw_mode_cb.config(state="disabled")
             self.level_cb.config(state="disabled")
+            self.enc_files_cb.config(state="disabled")
             self.def_pw_bar.grid_remove()
             self.custom_pw_frame.grid()
             for w in (self.pw_entry, self.pw_confirm_entry, self.btn_show_pw):
@@ -2283,6 +2514,7 @@ class App(tk.Tk):
             "protect": bool(self.protect_var.get()),
             "level": self.level_var.get(),
             "password_mode": self._selected_pw_mode(),
+            "encrypted_files": self._selected_enc_files_mode(),
         }
 
     def _set_busy(self, busy: bool):
@@ -2373,6 +2605,7 @@ class App(tk.Tk):
             "protect": bool(self.protect_var.get()),
             "password_mode": self._selected_pw_mode(),
             "level": self.level_var.get(),
+            "encrypted_files": self._selected_enc_files_mode(),
             "default_password_dpapi": def_blob,
             "password_dpapi": sched_blob,
             "audit_week_anchor": self._audit_week_anchor.strftime("%Y-%m-%d"),
@@ -2403,6 +2636,10 @@ class App(tk.Tk):
             self.protect_var.set(bool(d["protect"]))
         if d.get("level") in COMPRESSION_LEVELS:
             self.level_var.set(d["level"])
+
+        saved_enc_mode = d.get("encrypted_files")
+        if saved_enc_mode in ENC_FILES_LABELS:
+            self.enc_files_var.set(ENC_FILES_LABELS[saved_enc_mode])
 
         # Recover saved default password (Windows DPAPI)
         def_pw = dpapi_decrypt(d.get("default_password_dpapi") or "")
@@ -2440,6 +2677,26 @@ class App(tk.Tk):
         self._update_sched_label()
 
     # ---------------- transfer & schedule actions ---------------- #
+    def _confirm_nested_archives(self, job: dict, for_schedule: bool = False) -> bool:
+        if job.get("encrypted_files", ENC_FILES_INCLUDE) == ENC_FILES_EXCLUDE:
+            return True
+        nested = _find_encrypted_archives(job["source"])
+        if not nested:
+            return True
+        preview = "\n".join(f"  • {name}" for name in nested[:5])
+        if len(nested) > 5:
+            preview += f"\n  …and {len(nested) - 5} more"
+        prompt_end = "Schedule it anyway?" if for_schedule else "Continue?"
+        return messagebox.askyesno(
+            APP_NAME,
+            f"The source folder contains {len(nested)} existing encrypted archive"
+            f"{'' if len(nested) == 1 else 's'} (.7z/.zip/.rar):\n\n{preview}\n\n"
+            "They will be bundled inside the new encrypted archive and will "
+            "keep their original password(s).\n\n"
+            "Tip: To skip them and leave them in the source folder, click No "
+            f"and set 'Encrypted archives' to Exclude.\n\n{prompt_end}"
+        )
+
     def run_now(self):
         if self.running:
             return
@@ -2451,6 +2708,8 @@ class App(tk.Tk):
         err = validate_paths(job["source"], job["destination"])
         if err:
             messagebox.showerror(APP_NAME, err)
+            return
+        if job["protect"] and not self._confirm_nested_archives(job, for_schedule=False):
             return
         if job["mode"] == "move":
             note = ("Move will REMOVE originals from the source folder AFTER the encrypted archive "
@@ -2495,6 +2754,8 @@ class App(tk.Tk):
         if when <= datetime.now():
             messagebox.showerror(APP_NAME, "The scheduled time must be in the future.")
             return
+        if job["protect"] and not self._confirm_nested_archives(job, for_schedule=True):
+            return
         if job["mode"] == "move" and not messagebox.askyesno(
                 APP_NAME, "This job will MOVE (remove) files from the source folder when it runs.\n\nSchedule it?"):
             return
@@ -2506,7 +2767,9 @@ class App(tk.Tk):
             src_note = ("default password snapshot"
                         if job.get("password_mode") == PW_MODE_DEFAULT
                         else "custom transfer password")
-            prot_note = f" Protected: 7z, AES-256 ({job['level']}, {src_note})."
+            enc_note = (", excluding encrypted archives"
+                        if job.get("encrypted_files") == ENC_FILES_EXCLUDE else "")
+            prot_note = f" Protected: 7z, AES-256 ({job['level']}, {src_note}{enc_note})."
         else:
             prot_note = " Unprotected."
         self.log.write(EV_SCHED_SET, OK, trigger=BY_SCHEDULE, method=method_label(job["mode"]),
@@ -2536,6 +2799,8 @@ class App(tk.Tk):
         if self.next_run and self.job:
             if self.job.get("protect"):
                 tag = f"Protected ({self.job.get('level', 'Normal')})"
+                if self.job.get("encrypted_files") == ENC_FILES_EXCLUDE:
+                    tag += ", exclude encrypted"
                 if not self._sched_password:
                     tag += " — PASSWORD REQUIRED (re-schedule)"
             else:
