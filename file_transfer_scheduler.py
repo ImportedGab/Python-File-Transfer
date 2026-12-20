@@ -1,11 +1,11 @@
 """
-Scheduled File Transfer  (v1.4.4)
+Scheduled File Transfer  (v1.4.5)
 =================================
 Copy or Move files/folders from a source folder to a destination folder,
 either right now or at a scheduled date and time — with optional 7z AES-256
-compression & encryption, a built-in Restore tab, a Settings tab for a saved
-default password, weekly Audit Logs folders, and styled daily + weekly Excel
-audit workbooks.
+compression & encryption, nested .7z archive warnings & audit notes, a
+built-in Restore tab, a Settings tab for a saved default password, weekly
+Audit Logs folders, and styled daily + weekly Excel audit workbooks.
 
 - Transfer methods : Copy or Move (protected 7z AES-256 archive or plain files)
 - Run options      : Run Now, or Schedule (date + 12-hour time, optionally repeating)
@@ -68,7 +68,7 @@ except ImportError:
     HAS_OPENPYXL = False
 
 APP_NAME = "Scheduled File Transfer"
-APP_VERSION = "1.4.4"
+APP_VERSION = "1.4.5"
 MIN_PASSWORD_LEN = 12
 
 
@@ -104,6 +104,7 @@ EV_ARC_VERIFIED = "Archive verified"
 EV_ARC_RESTORED = "Archive restored"
 EV_DEF_PW_SAVED = "Default password updated"
 EV_DEF_PW_CLEARED = "Default password cleared"
+SEVENZ_SIGNATURE = b"7z\xbc\xaf\x27\x1c"
 
 FILE_EVENTS = (
     EV_COPY, EV_MOVE, EV_FOLDERS_REMOVED, EV_FOLDER_FAILED,
@@ -807,6 +808,29 @@ def new_run_id() -> str:
         return base
 
 
+def is_sevenz_archive(path: str) -> bool:
+    """Return True if the file ends with .7z and starts with the standard 7z signature."""
+    if not path.lower().endswith(".7z"):
+        return False
+    try:
+        with open(path, "rb") as f:
+            return f.read(len(SEVENZ_SIGNATURE)) == SEVENZ_SIGNATURE
+    except OSError:
+        return False
+
+
+def _find_sevenz_files(src: str):
+    """Return relative paths of existing .7z archives inside src."""
+    found = []
+    for root, _dnames, fnames in os.walk(src):
+        rel_root = os.path.relpath(root, src)
+        for name in fnames:
+            rel = name if rel_root == "." else os.path.join(rel_root, name)
+            if is_sevenz_archive(os.path.join(src, rel)):
+                found.append(rel)
+    return found
+
+
 def _safe_remove(path: str):
     try:
         if path and os.path.exists(path):
@@ -941,6 +965,7 @@ def _run_protected_transfer(job: dict, trigger: str, log: AuditLog, on_progress,
 
     added_files = []  # list of (rel, full_src_path, size)
     total_orig_bytes = 0
+    nested_7z_count = 0
     archive_write_err = None
 
     try:
@@ -957,11 +982,18 @@ def _run_protected_transfer(job: dict, trigger: str, log: AuditLog, on_progress,
                     with open(s_path, "rb"):
                         pass
                     size = os.path.getsize(s_path)
+                    is_nested_7z = is_sevenz_archive(s_path)
                     arc_entry = rel.replace(os.sep, "/")
                     z.write(s_path, arcname=arc_entry)
                     added_files.append((rel, s_path, size))
                     total_orig_bytes += size
-                    w(EV_COPY, OK, rel, fmt_size(size), "Added to the encrypted archive.")
+                    if is_nested_7z:
+                        nested_7z_count += 1
+                        copy_note = ("Added to the encrypted archive "
+                                     "(existing .7z — retains its original password if locked).")
+                    else:
+                        copy_note = "Added to the encrypted archive."
+                    w(EV_COPY, OK, rel, fmt_size(size), copy_note)
                 except Exception as e:
                     result["failed"] += 1
                     w(EV_COPY, FAILED, rel, "", f"Could not add this file to the archive. {explain_error(e)}")
@@ -1087,6 +1119,10 @@ def _run_protected_transfer(job: dict, trigger: str, log: AuditLog, on_progress,
     summary = (f"{n_files(result['ok'])} {verb_past} into encrypted archive '{arc_name}' "
                f"({fmt_size(total_orig_bytes) or '0 B'} → {fmt_size(arc_size) or '0 B'}, {ratio_txt}) "
                f"in {fmt_duration(time.time() - t0)}.")
+    if nested_7z_count:
+        summary += (f" Includes {nested_7z_count} existing .7z archive"
+                    f"{'' if nested_7z_count == 1 else 's'} "
+                    "(each keeps its original password if locked).")
     if result["failed"]:
         summary += f" {result['failed']} failed - see the FAILED rows for this run."
     status = FAILED if result["failed"] else OK
@@ -2440,6 +2476,24 @@ class App(tk.Tk):
         self._update_sched_label()
 
     # ---------------- transfer & schedule actions ---------------- #
+    def _confirm_nested_7z(self, job: dict, for_schedule: bool = False) -> bool:
+        nested = _find_sevenz_files(job["source"])
+        if not nested:
+            return True
+        preview = "\n".join(f"  • {name}" for name in nested[:5])
+        if len(nested) > 5:
+            preview += f"\n  …and {len(nested) - 5} more"
+        prompt_end = "Schedule it anyway?" if for_schedule else "Continue?"
+        return messagebox.askyesno(
+            APP_NAME,
+            f"The source folder contains {len(nested)} existing .7z archive"
+            f"{'' if len(nested) == 1 else 's'}:\n\n{preview}\n\n"
+            "They will be bundled inside the new encrypted archive and will "
+            "keep their original password(s) if locked.\n\n"
+            "Tip: To transfer a standalone archive without re-wrapping it, "
+            f"click No and uncheck 'Compress and encrypt'.\n\n{prompt_end}"
+        )
+
     def run_now(self):
         if self.running:
             return
@@ -2451,6 +2505,8 @@ class App(tk.Tk):
         err = validate_paths(job["source"], job["destination"])
         if err:
             messagebox.showerror(APP_NAME, err)
+            return
+        if job["protect"] and not self._confirm_nested_7z(job, for_schedule=False):
             return
         if job["mode"] == "move":
             note = ("Move will REMOVE originals from the source folder AFTER the encrypted archive "
@@ -2494,6 +2550,8 @@ class App(tk.Tk):
             return
         if when <= datetime.now():
             messagebox.showerror(APP_NAME, "The scheduled time must be in the future.")
+            return
+        if job["protect"] and not self._confirm_nested_7z(job, for_schedule=True):
             return
         if job["mode"] == "move" and not messagebox.askyesno(
                 APP_NAME, "This job will MOVE (remove) files from the source folder when it runs.\n\nSchedule it?"):
