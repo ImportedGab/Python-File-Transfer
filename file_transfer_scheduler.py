@@ -1,11 +1,12 @@
 """
-Scheduled File Transfer  (v1.4.4)
+Scheduled File Transfer  (v1.4.5)
 =================================
 Copy or Move files/folders from a source folder to a destination folder,
 either right now or at a scheduled date and time — with optional 7z AES-256
-compression & encryption, a built-in Restore tab, a Settings tab for a saved
-default password, weekly Audit Logs folders, and styled daily + weekly Excel
-audit workbooks.
+compression & encryption, automatic pass-through for already-encrypted
+archives (.7z, encrypted .zip), a built-in Restore tab, a Settings tab for a
+saved default password, weekly Audit Logs folders, and styled daily + weekly
+Excel audit workbooks.
 
 - Transfer methods : Copy or Move (protected 7z AES-256 archive or plain files)
 - Run options      : Run Now, or Schedule (date + 12-hour time, optionally repeating)
@@ -42,6 +43,7 @@ import sys
 import threading
 import time
 import webbrowser
+import zipfile
 from datetime import date, datetime, timedelta
 from pathlib import Path
 import tkinter as tk
@@ -68,7 +70,7 @@ except ImportError:
     HAS_OPENPYXL = False
 
 APP_NAME = "Scheduled File Transfer"
-APP_VERSION = "1.4.4"
+APP_VERSION = "1.4.5"
 MIN_PASSWORD_LEN = 12
 
 
@@ -104,6 +106,8 @@ EV_ARC_VERIFIED = "Archive verified"
 EV_ARC_RESTORED = "Archive restored"
 EV_DEF_PW_SAVED = "Default password updated"
 EV_DEF_PW_CLEARED = "Default password cleared"
+
+SEVENZ_SIGNATURE = b"7z\xbc\xaf\x27\x1c"
 
 FILE_EVENTS = (
     EV_COPY, EV_MOVE, EV_FOLDERS_REMOVED, EV_FOLDER_FAILED,
@@ -792,19 +796,38 @@ def unique_archive_paths(dst: str):
         i += 1
 
 
+DEFAULT_RUN_PREFIX = "RLR"
 _run_id_lock = threading.Lock()
-_last_run_id = {"base": "", "n": 0}
+_last_run_seq = {}  # key: (prefix, yyyymmdd) -> last integer used
 
 
-def new_run_id() -> str:
-    """Unique per run, even if two runs start within the same second."""
-    base = datetime.now().strftime("R%Y%m%d-%H%M%S")
+def _clean_run_prefix(raw: str = "") -> str:
+    letters = re.sub(r"[^A-Za-z]", "", (raw or "")).upper()
+    return letters[:5] if letters else DEFAULT_RUN_PREFIX
+
+
+def new_run_id(log=None, prefix: str = "") -> str:
+    """Return the next daily run ID, e.g. RLR-20261220-0001."""
+    pfx = _clean_run_prefix(prefix)
+    day_str = datetime.now().strftime("%Y%m%d")
+    pattern = re.compile(rf"^{re.escape(pfx)}-{day_str}-(\d+)$")
+
+    max_n = 0
+    if log is not None:
+        try:
+            rows = log.read_week(log.current_week_label)
+        except Exception:
+            rows = []
+        for r in rows:
+            m = pattern.match((r.get("Run #") or "").strip())
+            if m:
+                max_n = max(max_n, int(m.group(1)))
+
     with _run_id_lock:
-        if base == _last_run_id["base"]:
-            _last_run_id["n"] += 1
-            return f"{base}-{_last_run_id['n']}"
-        _last_run_id.update(base=base, n=1)
-        return base
+        key = (pfx, day_str)
+        next_n = max(max_n, _last_run_seq.get(key, 0)) + 1
+        _last_run_seq[key] = next_n
+        return f"{pfx}-{day_str}-{next_n:04d}"
 
 
 def _safe_remove(path: str):
@@ -840,6 +863,49 @@ def _is_bad_password_error(e: Exception) -> bool:
     return False
 
 
+def is_encrypted_archive(path: str):
+    """Return (True, reason) ONLY if `path` is confirmed to be an encrypted .7z or .zip archive.
+    Unencrypted .7z/.zip files and .rar files return (False, '') so they are still encrypted."""
+    low = path.lower()
+
+    # 1. Verify .7z signature AND confirm encryption via py7zr
+    if low.endswith(".7z"):
+        try:
+            with open(path, "rb") as f:
+                if f.read(len(SEVENZ_SIGNATURE)) != SEVENZ_SIGNATURE:
+                    return False, ""
+        except OSError:
+            return False, ""
+        if not HAS_PY7ZR or py7zr is None:
+            return False, ""
+        pw_req_cls = getattr(py7zr, "PasswordRequired", None)
+        if pw_req_cls is None and hasattr(py7zr, "exceptions"):
+            pw_req_cls = getattr(py7zr.exceptions, "PasswordRequired", None)
+        try:
+            with py7zr.SevenZipFile(path, mode="r") as z:
+                if z.needs_password():
+                    return True, "encrypted .7z archive"
+                return False, ""
+        except Exception as e:
+            if (pw_req_cls is not None and isinstance(e, pw_req_cls)) or _is_bad_password_error(e):
+                return True, "encrypted .7z archive"
+            return False, ""
+
+    # 2. Verify .zip files: skip ONLY if every non-directory entry has encryption bit 0x1 set
+    if low.endswith(".zip"):
+        try:
+            if not zipfile.is_zipfile(path):
+                return False, ""
+            with zipfile.ZipFile(path, "r") as zf:
+                file_infos = [info for info in zf.infolist() if not info.is_dir()]
+                if file_infos and all(bool(info.flag_bits & 0x1) for info in file_infos):
+                    return True, "encrypted .zip archive"
+        except Exception:
+            return False, ""
+
+    return False, ""
+
+
 def run_transfer(job: dict, trigger: str, log: AuditLog, on_progress, cancel: threading.Event,
                  password: str = "") -> dict:
     """Dispatch to either protected 7z AES-256 streaming transfer or plain v1.2 transfer."""
@@ -855,10 +921,11 @@ def _run_protected_transfer(job: dict, trigger: str, log: AuditLog, on_progress,
     level = job.get("level", "Normal")
     if level not in COMPRESSION_LEVELS:
         level = "Normal"
+    skip_encrypted = bool(job.get("skip_encrypted", True))
     method = method_label(mode)
     verb_past = "copied" if mode == "copy" else "moved"
     verb = "copy" if mode == "copy" else "move"
-    run_id = new_run_id()
+    run_id = new_run_id(log)
     t0 = time.time()
     result = {"ok": 0, "skipped": 0, "failed": 0, "total": 0, "bytes": 0,
               "cancelled": False, "run_id": run_id}
@@ -916,6 +983,18 @@ def _run_protected_transfer(job: dict, trigger: str, log: AuditLog, on_progress,
         result.update(status=OK, summary=summary)
         return result
 
+    # Separate verified already-encrypted archives (.7z / encrypted .zip) when skip_encrypted is enabled
+    already_encrypted = []  # list of (rel, reason)
+    to_archive = []         # list of rel
+    for rel in files:
+        s_path = os.path.join(src, rel)
+        if skip_encrypted:
+            is_enc, enc_reason = is_encrypted_archive(s_path)
+            if is_enc:
+                already_encrypted.append((rel, enc_reason))
+                continue
+        to_archive.append(rel)
+
     # Free space check on destination before writing anything
     try:
         free_bytes = shutil.disk_usage(dst).free
@@ -929,140 +1008,212 @@ def _run_protected_transfer(job: dict, trigger: str, log: AuditLog, on_progress,
     except OSError:
         pass
 
-    final_path, part_path, arc_name = unique_archive_paths(dst)
-    w(EV_START, OK,
-      details=f"Found {n_files(len(files))} to {verb} into encrypted archive '{arc_name}' "
-              f"(7z, AES-256, {level} compression · v{APP_VERSION}).")
+    final_path, part_path, arc_name = ("", "", "")
+    if to_archive:
+        final_path, part_path, arc_name = unique_archive_paths(dst)
+        if already_encrypted:
+            w(EV_START, OK,
+              details=f"Found {n_files(len(files))} to {verb}: {n_files(len(to_archive))} into encrypted archive "
+                      f"'{arc_name}' (7z, AES-256, {level} compression) and {n_files(len(already_encrypted))} "
+                      f"already-encrypted archive(s) to pass through directly · v{APP_VERSION}.")
+        else:
+            w(EV_START, OK,
+              details=f"Found {n_files(len(files))} to {verb} into encrypted archive '{arc_name}' "
+                      f"(7z, AES-256, {level} compression · v{APP_VERSION}).")
+    else:
+        w(EV_START, OK,
+          details=f"Found {n_files(len(already_encrypted))} already-encrypted archive(s) to {verb} directly "
+                  f"(re-encryption skipped · v{APP_VERSION}).")
 
-    filters = [
-        {"id": py7zr.FILTER_LZMA2, "preset": COMPRESSION_LEVELS[level]},
-        {"id": py7zr.FILTER_CRYPTO_AES256_SHA256},
-    ]
+    total_items = len(files)
+    done_items = 0
 
     added_files = []  # list of (rel, full_src_path, size)
     total_orig_bytes = 0
-    archive_write_err = None
+    arc_size = 0
+    ratio_txt = "0% saved"
+    digest = ""
 
-    try:
-        with py7zr.SevenZipFile(part_path, mode="w", filters=filters,
-                                password=password, header_encryption=True) as z:
-            for i, rel in enumerate(files, 1):
-                if cancel.is_set():
-                    result["cancelled"] = True
-                    break
-                s_path = os.path.join(src, rel)
-                on_progress(i - 1, len(files), f"Archiving: {rel}")
-                try:
-                    # Pre-verify readability so a locked/missing file never corrupts the archive stream
-                    with open(s_path, "rb"):
-                        pass
-                    size = os.path.getsize(s_path)
-                    arc_entry = rel.replace(os.sep, "/")
-                    z.write(s_path, arcname=arc_entry)
-                    added_files.append((rel, s_path, size))
-                    total_orig_bytes += size
-                    w(EV_COPY, OK, rel, fmt_size(size), "Added to the encrypted archive.")
-                except Exception as e:
-                    result["failed"] += 1
-                    w(EV_COPY, FAILED, rel, "", f"Could not add this file to the archive. {explain_error(e)}")
-
-            if not result["cancelled"]:
-                for rel_dir in empty_dirs:
+    # Step 1: Archive & verify all non-encrypted files (if any)
+    if to_archive:
+        filters = [
+            {"id": py7zr.FILTER_LZMA2, "preset": COMPRESSION_LEVELS[level]},
+            {"id": py7zr.FILTER_CRYPTO_AES256_SHA256},
+        ]
+        archive_write_err = None
+        try:
+            with py7zr.SevenZipFile(part_path, mode="w", filters=filters,
+                                    password=password, header_encryption=True) as z:
+                for rel in to_archive:
+                    if cancel.is_set():
+                        result["cancelled"] = True
+                        break
+                    s_path = os.path.join(src, rel)
+                    on_progress(done_items, total_items, f"Archiving: {rel}")
                     try:
-                        z.write(os.path.join(src, rel_dir), arcname=rel_dir.replace(os.sep, "/"))
-                    except Exception:
-                        pass
-    except Exception as e:
-        archive_write_err = e
+                        # Pre-verify readability so a locked/missing file never corrupts the archive stream
+                        with open(s_path, "rb"):
+                            pass
+                        size = os.path.getsize(s_path)
+                        arc_entry = rel.replace(os.sep, "/")
+                        z.write(s_path, arcname=arc_entry)
+                        added_files.append((rel, s_path, size))
+                        total_orig_bytes += size
+                        w(EV_COPY, OK, rel, fmt_size(size), "Added to the encrypted archive.")
+                    except Exception as e:
+                        result["failed"] += 1
+                        w(EV_COPY, FAILED, rel, "", f"Could not add this file to the archive. {explain_error(e)}")
+                    done_items += 1
 
-    # Handle Stop button -> clean up unfinished .part file
+                if not result["cancelled"]:
+                    for rel_dir in empty_dirs:
+                        try:
+                            z.write(os.path.join(src, rel_dir), arcname=rel_dir.replace(os.sep, "/"))
+                        except Exception:
+                            pass
+        except Exception as e:
+            archive_write_err = e
+
+        # Handle Stop button -> clean up unfinished .part file
+        if result["cancelled"]:
+            _safe_remove(part_path)
+            on_progress(total_items, total_items, "")
+            summary = "Stopped by the user. Unfinished archive was removed and originals were left untouched."
+            w(EV_FINISH, STOPPED, size="0 B", details=summary)
+            result.update(status=STOPPED, summary=summary)
+            return result
+
+        if archive_write_err is not None:
+            _safe_remove(part_path)
+            on_progress(total_items, total_items, "")
+            msg = f"Could not create the encrypted archive. Originals were left untouched. {explain_error(archive_write_err)}"
+            w(EV_ARC_CREATED, FAILED, arc_name, BLANK, msg)
+            w(EV_FINISH, FAILED, size="0 B", details=msg)
+            result["failed"] += 1
+            result.update(status=FAILED, summary=msg)
+            return result
+
+        if not added_files:
+            _safe_remove(part_path)
+            on_progress(total_items, total_items, "")
+            msg = "No readable files could be added to the archive. Originals were left untouched."
+            w(EV_ARC_CREATED, FAILED, arc_name, BLANK, msg)
+            w(EV_FINISH, FAILED, size="0 B", details=msg)
+            result["failed"] += 1
+            result.update(status=FAILED, summary=msg)
+            return result
+
+        # Atomic rename: .part -> .7z
+        try:
+            os.replace(part_path, final_path)
+            arc_size = os.path.getsize(final_path)
+        except OSError as e:
+            _safe_remove(part_path)
+            on_progress(total_items, total_items, "")
+            msg = f"Could not finalize the archive file. Originals were left untouched. {explain_error(e)}"
+            w(EV_ARC_CREATED, FAILED, arc_name, BLANK, msg)
+            w(EV_FINISH, FAILED, size="0 B", details=msg)
+            result["failed"] += 1
+            result.update(status=FAILED, summary=msg)
+            return result
+
+        if total_orig_bytes > 0:
+            saved_pct = round((1.0 - (arc_size / total_orig_bytes)) * 100)
+            ratio_txt = f"{saved_pct}% saved" if saved_pct >= 0 else f"{abs(saved_pct)}% larger"
+        else:
+            ratio_txt = "0% saved"
+
+        w(EV_ARC_CREATED, OK, arc_name, fmt_size(arc_size),
+          f"Original {fmt_size(total_orig_bytes) or '0 B'} → {fmt_size(arc_size) or '0 B'} "
+          f"({ratio_txt}) · 7z, AES-256, {level} compression.")
+
+        # Verify: re-read archive, test-decrypt all entries, and compute SHA-256
+        on_progress(done_items, total_items, f"Verifying {arc_name}...")
+        verified = False
+        verify_err = ""
+        try:
+            with py7zr.SevenZipFile(final_path, mode="r", password=password) as z:
+                bad_entry = z.testzip()
+                if bad_entry is not None:
+                    verify_err = f"Integrity check failed on '{bad_entry}'."
+                else:
+                    names = set(z.getnames())
+                    missing = [rel for rel, _, _ in added_files if rel.replace(os.sep, "/") not in names]
+                    if missing:
+                        verify_err = f"{len(missing)} expected file(s) missing from the verified archive."
+                    else:
+                        digest = sha256_file(final_path)
+                        verified = True
+        except Exception as e:
+            verify_err = explain_error(e)
+
+        if not verified:
+            w(EV_ARC_VERIFIED, FAILED, arc_name, BLANK,
+              f"Verification failed. Originals were left untouched. {verify_err}")
+            result["failed"] += 1
+            summary = f"Archive '{arc_name}' failed verification. Originals were left untouched."
+            w(EV_FINISH, FAILED, size=fmt_size(arc_size) or "0 B", details=summary)
+            result.update(status=FAILED, summary=summary)
+            on_progress(total_items, total_items, "")
+            return result
+
+        w(EV_ARC_VERIFIED, OK, arc_name, fmt_size(arc_size),
+          f"Test-decrypt passed · SHA-256 {digest}.")
+
+    # Step 2: Direct pass-through for already-encrypted archives (atomic .part + SHA-256 verified)
+    passthrough_ok = []  # list of (rel, full_src_path, full_dst_path, size, sha256)
+    passthrough_bytes = 0
+    for rel, enc_reason in already_encrypted:
+        if cancel.is_set():
+            result["cancelled"] = True
+            break
+        s_path = os.path.join(src, rel)
+        d_path = os.path.join(dst, rel)
+        on_progress(done_items, total_items, f"Passing through (already encrypted): {rel}")
+        d_part = ""
+        try:
+            os.makedirs(os.path.dirname(d_path), exist_ok=True)
+            size = os.path.getsize(s_path)
+            extra = ""
+            if os.path.exists(d_path):
+                d_path = unique_path(d_path)
+                extra = f" Saved as '{os.path.basename(d_path)}' (destination file already existed)."
+            d_part = d_path + ".part"
+            shutil.copy2(s_path, d_part)
+            if os.path.getsize(d_part) != size:
+                raise OSError("Destination size mismatch after direct copy.")
+            src_hash = sha256_file(s_path)
+            dst_hash = sha256_file(d_part)
+            if src_hash != dst_hash:
+                raise OSError("SHA-256 verification failed after direct copy.")
+            os.replace(d_part, d_path)
+            d_part = ""
+            passthrough_ok.append((rel, s_path, d_path, size, dst_hash))
+            passthrough_bytes += size
+            w(EV_COPY, OK, rel, fmt_size(size),
+              f"Skipped re-encryption ({enc_reason}); transferred directly & verified · SHA-256 {dst_hash}.{extra}")
+        except Exception as e:
+            _safe_remove(d_part)
+            result["failed"] += 1
+            w(EV_COPY, FAILED, rel, "", f"Could not pass through already-encrypted archive. {explain_error(e)}")
+        done_items += 1
+
+    # Preserve empty folders in pure pass-through mode
+    if not to_archive and not result["cancelled"]:
+        for rel_dir in empty_dirs:
+            try:
+                os.makedirs(os.path.join(dst, rel_dir), exist_ok=True)
+            except OSError as e:
+                w(EV_FOLDER_FAILED, FAILED, rel_dir, details=f"Could not create this folder. {explain_error(e)}")
+
     if result["cancelled"]:
-        _safe_remove(part_path)
-        on_progress(len(files), len(files), "")
-        summary = "Stopped by the user. Unfinished archive was removed and originals were left untouched."
-        w(EV_FINISH, STOPPED, size="0 B", details=summary)
+        on_progress(total_items, total_items, "")
+        summary = "Stopped by the user. Originals were left untouched."
+        w(EV_FINISH, STOPPED, size=fmt_size(arc_size + passthrough_bytes) or "0 B", details=summary)
         result.update(status=STOPPED, summary=summary)
         return result
 
-    if archive_write_err is not None:
-        _safe_remove(part_path)
-        on_progress(len(files), len(files), "")
-        msg = f"Could not create the encrypted archive. Originals were left untouched. {explain_error(archive_write_err)}"
-        w(EV_ARC_CREATED, FAILED, arc_name, BLANK, msg)
-        w(EV_FINISH, FAILED, size="0 B", details=msg)
-        result["failed"] += 1
-        result.update(status=FAILED, summary=msg)
-        return result
-
-    if not added_files:
-        _safe_remove(part_path)
-        on_progress(len(files), len(files), "")
-        msg = "No readable files could be added to the archive. Originals were left untouched."
-        w(EV_ARC_CREATED, FAILED, arc_name, BLANK, msg)
-        w(EV_FINISH, FAILED, size="0 B", details=msg)
-        result["failed"] += 1
-        result.update(status=FAILED, summary=msg)
-        return result
-
-    # Atomic rename: .part -> .7z
-    try:
-        os.replace(part_path, final_path)
-        arc_size = os.path.getsize(final_path)
-    except OSError as e:
-        _safe_remove(part_path)
-        on_progress(len(files), len(files), "")
-        msg = f"Could not finalize the archive file. Originals were left untouched. {explain_error(e)}"
-        w(EV_ARC_CREATED, FAILED, arc_name, BLANK, msg)
-        w(EV_FINISH, FAILED, size="0 B", details=msg)
-        result["failed"] += 1
-        result.update(status=FAILED, summary=msg)
-        return result
-
-    if total_orig_bytes > 0:
-        saved_pct = round((1.0 - (arc_size / total_orig_bytes)) * 100)
-        ratio_txt = f"{saved_pct}% saved" if saved_pct >= 0 else f"{abs(saved_pct)}% larger"
-    else:
-        ratio_txt = "0% saved"
-
-    w(EV_ARC_CREATED, OK, arc_name, fmt_size(arc_size),
-      f"Original {fmt_size(total_orig_bytes) or '0 B'} → {fmt_size(arc_size) or '0 B'} "
-      f"({ratio_txt}) · 7z, AES-256, {level} compression.")
-
-    # Verify: re-read archive, test-decrypt all entries, and compute SHA-256
-    on_progress(len(files), len(files), f"Verifying {arc_name}...")
-    verified = False
-    verify_err = ""
-    digest = ""
-    try:
-        with py7zr.SevenZipFile(final_path, mode="r", password=password) as z:
-            bad_entry = z.testzip()
-            if bad_entry is not None:
-                verify_err = f"Integrity check failed on '{bad_entry}'."
-            else:
-                names = set(z.getnames())
-                missing = [rel for rel, _, _ in added_files if rel.replace(os.sep, "/") not in names]
-                if missing:
-                    verify_err = f"{len(missing)} expected file(s) missing from the verified archive."
-                else:
-                    digest = sha256_file(final_path)
-                    verified = True
-    except Exception as e:
-        verify_err = explain_error(e)
-
-    if not verified:
-        w(EV_ARC_VERIFIED, FAILED, arc_name, BLANK,
-          f"Verification failed. Originals were left untouched. {verify_err}")
-        result["failed"] += 1
-        summary = f"Archive '{arc_name}' failed verification. Originals were left untouched."
-        w(EV_FINISH, FAILED, size=fmt_size(arc_size) or "0 B", details=summary)
-        result.update(status=FAILED, summary=summary)
-        on_progress(len(files), len(files), "")
-        return result
-
-    w(EV_ARC_VERIFIED, OK, arc_name, fmt_size(arc_size),
-      f"Test-decrypt passed · SHA-256 {digest}.")
-
-    # Move mode: delete originals ONLY after verification passed, and ONLY files added to the archive
+    # Step 3: Move mode — delete originals ONLY after verification passed
     if mode == "move":
         for rel, s_path, size in added_files:
             try:
@@ -1074,24 +1225,54 @@ def _run_protected_transfer(job: dict, trigger: str, log: AuditLog, on_progress,
                 result["failed"] += 1
                 w(EV_MOVE, FAILED, rel, fmt_size(size),
                   f"Archive is verified and safe, but the original could not be removed. {explain_error(e)}")
+        for rel, s_path, _d_path, size, _h in passthrough_ok:
+            try:
+                os.remove(s_path)
+                result["ok"] += 1
+                result["bytes"] += size
+                w(EV_MOVE, OK, rel, fmt_size(size), "Original removed after verified direct transfer.")
+            except Exception as e:
+                result["failed"] += 1
+                w(EV_MOVE, FAILED, rel, fmt_size(size),
+                  f"Direct copy is verified and safe, but the original could not be removed. {explain_error(e)}")
         removed = _remove_empty_subdirs(src)
         if removed:
             w(EV_FOLDERS_REMOVED, OK, size=BLANK,
               details=f"Removed {removed} empty folder{'s' if removed != 1 else ''} "
                       f"from the source folder after the move.")
     else:
-        result["ok"] = len(added_files)
-        result["bytes"] = total_orig_bytes
+        result["ok"] = len(added_files) + len(passthrough_ok)
+        result["bytes"] = total_orig_bytes + passthrough_bytes
 
-    on_progress(len(files), len(files), "")
-    summary = (f"{n_files(result['ok'])} {verb_past} into encrypted archive '{arc_name}' "
-               f"({fmt_size(total_orig_bytes) or '0 B'} → {fmt_size(arc_size) or '0 B'}, {ratio_txt}) "
-               f"in {fmt_duration(time.time() - t0)}.")
+    on_progress(total_items, total_items, "")
+    elapsed = fmt_duration(time.time() - t0)
+    total_out_bytes = arc_size + passthrough_bytes
+
+    if added_files and passthrough_ok:
+        summary = (f"{n_files(result['ok'])} {verb_past}: {n_files(len(added_files))} into encrypted archive "
+                   f"'{arc_name}' ({fmt_size(total_orig_bytes) or '0 B'} → {fmt_size(arc_size) or '0 B'}, {ratio_txt}) "
+                   f"+ {n_files(len(passthrough_ok))} passed through directly "
+                   f"(already encrypted, {fmt_size(passthrough_bytes) or '0 B'}) in {elapsed}.")
+    elif added_files:
+        summary = (f"{n_files(result['ok'])} {verb_past} into encrypted archive '{arc_name}' "
+                   f"({fmt_size(total_orig_bytes) or '0 B'} → {fmt_size(arc_size) or '0 B'}, {ratio_txt}) "
+                   f"in {elapsed}.")
+    elif passthrough_ok:
+        summary = (f"{n_files(result['ok'])} {verb_past} directly "
+                   f"(already encrypted; skipped re-encryption, {fmt_size(passthrough_bytes) or '0 B'}) "
+                   f"in {elapsed}.")
+    else:
+        summary = f"No files could be transferred in {elapsed}."
+
     if result["failed"]:
         summary += f" {result['failed']} failed - see the FAILED rows for this run."
     status = FAILED if result["failed"] else OK
-    w(EV_FINISH, status, size=fmt_size(arc_size) or "0 B", details=summary)
-    result.update(status=status, summary=summary, archive=final_path, sha256=digest)
+    w(EV_FINISH, status, size=fmt_size(total_out_bytes) or "0 B", details=summary)
+    result.update(status=status, summary=summary)
+    if final_path:
+        result["archive"] = final_path
+    if digest:
+        result["sha256"] = digest
     return result
 
 
@@ -1103,7 +1284,7 @@ def _run_plain_transfer(job: dict, trigger: str, log: AuditLog, on_progress, can
     file_event = EV_COPY if mode == "copy" else EV_MOVE
     verb_past = "copied" if mode == "copy" else "moved"
     verb = "copy" if mode == "copy" else "move"
-    run_id = new_run_id()
+    run_id = new_run_id(log)
     t0 = time.time()
     result = {"ok": 0, "skipped": 0, "failed": 0, "total": 0, "bytes": 0,
               "cancelled": False, "run_id": run_id}
@@ -1505,8 +1686,11 @@ def build_report_html(rows, log_path, user, computer, week_label="") -> str:
     file_rows = [
         r for r in rows
         if g(r, "What Happened") in (EV_COPY, EV_MOVE)
-        and not (g(r, "Method") == "Move" and g(r, "What Happened") == EV_COPY
-                 and "encrypted archive" in g(r, "Details"))
+        and not (
+            g(r, "Method") == "Move"
+            and g(r, "What Happened") == EV_COPY
+            and ("encrypted archive" in g(r, "Details") or "Skipped re-encryption" in g(r, "Details"))
+        )
     ]
     n_ok = sum(1 for r in file_rows if g(r, "Status") == OK)
     n_skip = sum(1 for r in file_rows if g(r, "Status") == SKIPPED)
@@ -1637,8 +1821,8 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title(f"{APP_NAME}  v{APP_VERSION}")
-        self.geometry("1140x840")
-        self.minsize(940, 760)
+        self.geometry("1140x860")
+        self.minsize(940, 780)
 
         self._audit_week_anchor = load_anchor_date_from_settings()
         self.log = AuditLog(AUDIT_LOGS_DIR, self._audit_week_anchor)
@@ -1659,6 +1843,7 @@ class App(tk.Tk):
         self.mode_var = tk.StringVar(value="copy")
         self.conflict_var = tk.StringVar(value="Skip existing files")
         self.protect_var = tk.BooleanVar(value=True)
+        self.skip_encrypted_var = tk.BooleanVar(value=True)
         self.pw_mode_var = tk.StringVar(value=PW_MODE_LABELS[PW_MODE_CUSTOM])
         self.level_var = tk.StringVar(value="Normal")
         self.pw_var = tk.StringVar()
@@ -1790,31 +1975,38 @@ class App(tk.Tk):
             variable=self.protect_var
         ).grid(row=0, column=0, columnspan=5, sticky="w")
 
-        # Row 1: Password source dropdown + Compression level
-        ttk.Label(pr_box, text="Password option:").grid(row=1, column=0, sticky="w", pady=(8, 2))
+        self.skip_enc_cb = ttk.Checkbutton(
+            pr_box,
+            text="Skip re-encrypting already-encrypted archives (.7z, encrypted .zip — pass through directly)",
+            variable=self.skip_encrypted_var,
+        )
+        self.skip_enc_cb.grid(row=1, column=0, columnspan=5, sticky="w", padx=(18, 0), pady=(4, 0))
+
+        # Row 2: Password source dropdown + Compression level
+        ttk.Label(pr_box, text="Password option:").grid(row=2, column=0, sticky="w", pady=(8, 2))
         self.pw_mode_cb = ttk.Combobox(
             pr_box, textvariable=self.pw_mode_var,
             values=list(PW_MODE_CHOICES), state="readonly", width=34)
-        self.pw_mode_cb.grid(row=1, column=1, sticky="w", padx=(6, 12), pady=(8, 2))
+        self.pw_mode_cb.grid(row=2, column=1, sticky="w", padx=(6, 12), pady=(8, 2))
 
-        ttk.Label(pr_box, text="Compression level:").grid(row=1, column=2, sticky="w", pady=(8, 2))
+        ttk.Label(pr_box, text="Compression level:").grid(row=2, column=2, sticky="w", pady=(8, 2))
         self.level_cb = ttk.Combobox(
             pr_box, textvariable=self.level_var,
             values=list(COMPRESSION_LEVELS), state="readonly", width=14)
-        self.level_cb.grid(row=1, column=3, sticky="w", padx=6, pady=(8, 2))
+        self.level_cb.grid(row=2, column=3, sticky="w", padx=6, pady=(8, 2))
 
-        # Row 2A: Default password info bar (shown when "Use default password" is selected)
+        # Row 3A: Default password info bar (shown when "Use default password" is selected)
         self.def_pw_bar = ttk.Frame(pr_box)
-        self.def_pw_bar.grid(row=2, column=0, columnspan=5, sticky="ew", pady=(8, 2))
+        self.def_pw_bar.grid(row=3, column=0, columnspan=5, sticky="ew", pady=(8, 2))
         self.def_pw_status_lbl = ttk.Label(self.def_pw_bar, text="")
         self.def_pw_status_lbl.pack(side="left")
         self.btn_go_settings = ttk.Button(
             self.def_pw_bar, text="Open Settings...", command=self._go_to_settings)
         self.btn_go_settings.pack(side="left", padx=(12, 0))
 
-        # Row 2B: Custom password inputs (shown when "Set password for this transfer" is selected)
+        # Row 3B: Custom password inputs (shown when "Set password for this transfer" is selected)
         self.custom_pw_frame = ttk.Frame(pr_box)
-        self.custom_pw_frame.grid(row=3, column=0, columnspan=5, sticky="ew", pady=(6, 2))
+        self.custom_pw_frame.grid(row=4, column=0, columnspan=5, sticky="ew", pady=(6, 2))
         self.custom_pw_frame.columnconfigure(1, weight=1)
         self.custom_pw_frame.columnconfigure(3, weight=1)
 
@@ -1840,7 +2032,7 @@ class App(tk.Tk):
             pr_box,
             text="⚠ No password recovery: if you lose the password, the archive cannot be opened.",
             foreground="#7a4a00")
-        self.pw_warn_label.grid(row=4, column=0, columnspan=5, sticky="w", pady=(4, 0))
+        self.pw_warn_label.grid(row=5, column=0, columnspan=5, sticky="w", pady=(4, 0))
 
         # Run now
         r = ttk.LabelFrame(p, text="Run now", padding=10)
@@ -2158,6 +2350,7 @@ class App(tk.Tk):
         if protected:
             self.conflict_lbl.grid_remove()
             self.conflict_cb.grid_remove()
+            self.skip_enc_cb.config(state="normal")
             self.pw_mode_cb.config(state="readonly")
             self.level_cb.config(state="readonly")
 
@@ -2188,6 +2381,7 @@ class App(tk.Tk):
         else:
             self.conflict_lbl.grid()
             self.conflict_cb.grid()
+            self.skip_enc_cb.config(state="disabled")
             self.pw_mode_cb.config(state="disabled")
             self.level_cb.config(state="disabled")
             self.def_pw_bar.grid_remove()
@@ -2281,6 +2475,7 @@ class App(tk.Tk):
             "conflict": CONFLICT_CHOICES[self.conflict_var.get()],
             "repeat": self.repeat_var.get(),
             "protect": bool(self.protect_var.get()),
+            "skip_encrypted": bool(self.skip_encrypted_var.get()),
             "level": self.level_var.get(),
             "password_mode": self._selected_pw_mode(),
         }
@@ -2371,6 +2566,7 @@ class App(tk.Tk):
             "conflict": self.conflict_var.get(),
             "repeat": self.repeat_var.get(),
             "protect": bool(self.protect_var.get()),
+            "skip_encrypted": bool(self.skip_encrypted_var.get()),
             "password_mode": self._selected_pw_mode(),
             "level": self.level_var.get(),
             "default_password_dpapi": def_blob,
@@ -2401,6 +2597,8 @@ class App(tk.Tk):
             self.repeat_var.set(d["repeat"])
         if "protect" in d:
             self.protect_var.set(bool(d["protect"]))
+        if "skip_encrypted" in d:
+            self.skip_encrypted_var.set(bool(d["skip_encrypted"]))
         if d.get("level") in COMPRESSION_LEVELS:
             self.level_var.set(d["level"])
 
@@ -2454,7 +2652,7 @@ class App(tk.Tk):
             return
         if job["mode"] == "move":
             note = ("Move will REMOVE originals from the source folder AFTER the encrypted archive "
-                    "is created and verified.\n\nContinue?"
+                    "and any passed-through files are verified.\n\nContinue?"
                     if job["protect"] else
                     "Move will REMOVE the files from the source folder.\n\nContinue?")
             if not messagebox.askyesno(APP_NAME, note):
@@ -2506,7 +2704,8 @@ class App(tk.Tk):
             src_note = ("default password snapshot"
                         if job.get("password_mode") == PW_MODE_DEFAULT
                         else "custom transfer password")
-            prot_note = f" Protected: 7z, AES-256 ({job['level']}, {src_note})."
+            skip_note = "skip already-encrypted" if job.get("skip_encrypted", True) else "re-wrap all files"
+            prot_note = f" Protected: 7z, AES-256 ({job['level']}, {src_note}, {skip_note})."
         else:
             prot_note = " Unprotected."
         self.log.write(EV_SCHED_SET, OK, trigger=BY_SCHEDULE, method=method_label(job["mode"]),
