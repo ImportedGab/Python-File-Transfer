@@ -1,0 +1,1195 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Scheduled File Transfer</title>
+  <style>
+    :root {
+      --bg: #fafafa;
+      --surface: #ffffff;
+      --muted-bg: #f4f4f5;
+      --border: #e4e4e7;
+      --border-strong: #d4d4d8;
+      --fg: #09090b;
+      --muted: #71717a;
+      --primary: #18181b;
+      --primary-hover: #27272a;
+      --primary-fg: #fafafa;
+      --danger: #991b1b;
+      --danger-bg: #fef2f2;
+      --danger-border: #fecaca;
+      --ok: #166534;
+      --ok-bg: #eef6e7;
+      --skip: #854d0e;
+      --skip-bg: #fdf4de;
+      --stop: #475569;
+      --stop-bg: #eceff3;
+      --info: #1e3a8a;
+      --info-bg: #eff6ff;
+      --info-border: #bfdbfe;
+      --radius: 10px;
+      --radius-sm: 7px;
+      --shadow-sm: 0 1px 2px rgba(9, 9, 11, 0.04);
+      --shadow-lg: 0 16px 40px rgba(9, 9, 11, 0.14);
+      --mono: ui-monospace, "Cascadia Mono", Consolas, monospace;
+      --sans: Inter, "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
+    }
+
+    * { box-sizing: border-box; }
+    html, body { height: 100%; margin: 0; font-family: var(--sans); background: var(--bg); color: var(--fg); font-size: 13.5px; line-height: 1.45; -webkit-font-smoothing: antialiased; }
+
+    .app { display: flex; height: 100vh; overflow: hidden; }
+
+    /* Sidebar */
+    .sidebar {
+      width: 232px; flex-shrink: 0; background: var(--surface); border-right: 1px solid var(--border);
+      display: flex; flex-direction: column; padding: 14px 10px; transition: width 0.18s ease;
+    }
+    .sidebar.collapsed { width: 64px; }
+    .brand { display: flex; align-items: center; gap: 10px; padding: 6px 8px 16px; border-bottom: 1px solid var(--border); margin-bottom: 10px; overflow: hidden; }
+    .brand-mark {
+      width: 30px; height: 30px; border-radius: 8px; background: var(--primary); color: var(--primary-fg);
+      display: flex; align-items: center; justify-content: center; flex-shrink: 0;
+    }
+    .brand-meta { min-width: 0; white-space: nowrap; }
+    .brand-title { font-size: 13px; font-weight: 700; letter-spacing: -0.01em; line-height: 1.2; }
+    .brand-sub { font-size: 11px; color: var(--muted); }
+    .sidebar.collapsed .brand-meta,
+    .sidebar.collapsed .nav-label,
+    .sidebar.collapsed .sidebar-ver { display: none; }
+    .sidebar.collapsed .brand { justify-content: center; padding-left: 0; padding-right: 0; }
+
+    .nav { display: flex; flex-direction: column; gap: 3px; flex: 1; }
+    .nav-item {
+      display: flex; align-items: center; gap: 10px; width: 100%; border: 0; background: transparent;
+      color: var(--muted); padding: 9px 10px; border-radius: var(--radius-sm); font: inherit;
+      font-weight: 500; cursor: pointer; text-align: left; transition: background 0.12s, color 0.12s;
+      white-space: nowrap; overflow: hidden;
+    }
+    .nav-item svg { width: 17px; height: 17px; flex-shrink: 0; }
+    .nav-item:hover { background: var(--muted-bg); color: var(--fg); }
+    .nav-item.active { background: var(--primary); color: var(--primary-fg); }
+    .sidebar.collapsed .nav-item { justify-content: center; padding: 9px 0; }
+
+    .sidebar-foot { border-top: 1px solid var(--border); padding-top: 10px; display: flex; flex-direction: column; gap: 6px; }
+    .sidebar-ver { font-size: 11px; color: var(--muted); padding: 0 10px; display: flex; justify-content: space-between; align-items: center; }
+    .ver-pill { background: var(--muted-bg); border: 1px solid var(--border); border-radius: 999px; padding: 1px 7px; font-weight: 600; color: var(--fg); font-size: 10.5px; }
+
+    /* Main Workspace */
+    .main { flex: 1; min-width: 0; display: flex; flex-direction: column; overflow: hidden; }
+    .topbar {
+      padding: 16px 24px 14px; background: var(--surface); border-bottom: 1px solid var(--border);
+      display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-shrink: 0;
+    }
+    .topbar h1 { margin: 0; font-size: 18px; font-weight: 700; letter-spacing: -0.02em; }
+    .topbar p { margin: 2px 0 0; font-size: 12.5px; color: var(--muted); }
+    .content { flex: 1; overflow-y: auto; padding: 18px 24px 28px; display: flex; flex-direction: column; gap: 14px; }
+
+    .panel { display: none; flex-direction: column; gap: 14px; }
+    .panel.active { display: flex; }
+
+    .card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+      padding: 16px 18px; box-shadow: var(--shadow-sm);
+    }
+    .card-head { margin-bottom: 12px; display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+    .card-title { font-size: 14px; font-weight: 600; letter-spacing: -0.01em; margin: 0; }
+    .card-desc { font-size: 12px; color: var(--muted); margin: 2px 0 0; }
+
+    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    .grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+    .sched-grid { display: grid; grid-template-columns: 1.5fr 0.7fr 0.7fr 0.8fr 1fr; gap: 10px; align-items: end; }
+    @media (max-width: 980px) { .sched-grid { grid-template-columns: 1fr 1fr; } }
+
+    .field { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+    .label { font-size: 12px; font-weight: 600; color: var(--fg); }
+    .hint { font-size: 11.5px; color: var(--muted); }
+    .hint.err { color: var(--danger); }
+    .hint.warn { color: var(--skip); }
+    .hint.ok { color: var(--ok); }
+
+    .input-group { display: flex; gap: 6px; align-items: center; min-width: 0; }
+    input[type="text"], input[type="password"], input[type="date"], input[type="number"], select {
+      width: 100%; height: 35px; border: 1px solid var(--border); border-radius: var(--radius-sm);
+      background: var(--surface); color: var(--fg); padding: 0 10px; font: inherit; font-size: 13px;
+      outline: none; transition: border-color 0.12s, box-shadow 0.12s;
+    }
+    input:focus, select:focus { border-color: var(--primary); box-shadow: 0 0 0 2px rgba(24, 24, 27, 0.08); }
+    input:disabled, select:disabled { background: var(--muted-bg); color: var(--muted); cursor: not-allowed; }
+    input.mono { font-family: var(--mono); font-size: 12px; }
+
+    .pw-wrap { position: relative; width: 100%; }
+    .pw-wrap input { padding-right: 36px; }
+    .eye-btn {
+      position: absolute; right: 4px; top: 50%; transform: translateY(-50%); width: 28px; height: 28px;
+      border: 0; background: transparent; color: var(--muted); border-radius: 5px;
+      display: flex; align-items: center; justify-content: center; cursor: pointer;
+    }
+    .eye-btn:hover { background: var(--muted-bg); color: var(--fg); }
+    .eye-btn svg { width: 15px; height: 15px; }
+
+    /* Segmented toggle */
+    .seg { display: inline-flex; background: var(--muted-bg); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 2px; height: 35px; width: 100%; }
+    .seg button {
+      flex: 1; border: 0; background: transparent; color: var(--muted); border-radius: 5px;
+      font: inherit; font-size: 12.5px; font-weight: 600; cursor: pointer; transition: all 0.12s;
+    }
+    .seg button.active { background: var(--surface); color: var(--fg); box-shadow: var(--shadow-sm); }
+
+    /* Switch */
+    .switch-row { display: flex; align-items: center; gap: 9px; cursor: pointer; user-select: none; }
+    .switch { position: relative; width: 38px; height: 22px; flex-shrink: 0; }
+    .switch input { opacity: 0; width: 0; height: 0; }
+    .switch-track {
+      position: absolute; inset: 0; background: var(--border-strong); border-radius: 999px; transition: background 0.15s;
+    }
+    .switch-track::after {
+      content: ""; position: absolute; left: 3px; top: 3px; width: 16px; height: 16px;
+      background: #fff; border-radius: 50%; transition: transform 0.15s; box-shadow: 0 1px 2px rgba(0,0,0,0.2);
+    }
+    .switch input:checked + .switch-track { background: var(--primary); }
+    .switch input:checked + .switch-track::after { transform: translateX(16px); }
+
+    /* Buttons */
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      height: 35px; padding: 0 13px; border-radius: var(--radius-sm); border: 1px solid var(--border);
+      background: var(--surface); color: var(--fg); font: inherit; font-size: 12.5px; font-weight: 600;
+      cursor: pointer; white-space: nowrap; transition: background 0.12s, border-color 0.12s;
+    }
+    .btn svg { width: 14px; height: 14px; }
+    .btn:hover:not(:disabled) { background: var(--muted-bg); border-color: var(--border-strong); }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .btn-primary { background: var(--primary); color: var(--primary-fg); border-color: var(--primary); }
+    .btn-primary:hover:not(:disabled) { background: var(--primary-hover); border-color: var(--primary-hover); }
+    .btn-danger { color: var(--danger); border-color: var(--danger-border); background: var(--danger-bg); }
+    .btn-danger:hover:not(:disabled) { background: #fee2e2; }
+    .btn-sm { height: 30px; padding: 0 10px; font-size: 12px; }
+
+    .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .spacer { flex: 1; }
+
+    /* Banners & Status */
+    .banner {
+      padding: 10px 12px; border-radius: var(--radius-sm); font-size: 12.5px;
+      border: 1px solid var(--border); background: var(--muted-bg); color: var(--fg);
+      display: flex; align-items: center; gap: 10px;
+    }
+    .banner.info { background: var(--info-bg); border-color: var(--info-border); color: var(--info); }
+    .banner.danger { background: var(--danger-bg); border-color: var(--danger-border); color: var(--danger); }
+    .banner.ok { background: var(--ok-bg); border-color: #c5e1b0; color: var(--ok); }
+    .banner.warn { background: var(--skip-bg); border-color: #f3d794; color: var(--skip); }
+
+    .progress-track { height: 8px; background: var(--muted-bg); border-radius: 999px; overflow: hidden; border: 1px solid var(--border); }
+    .progress-fill { height: 100%; width: 0%; background: var(--primary); transition: width 0.14s ease; }
+
+    .divider { height: 1px; background: var(--border); margin: 12px 0; }
+
+    /* Badges */
+    .badge { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; letter-spacing: 0.01em; }
+    .badge-OK { background: #70ad3e; color: #14290a; }
+    .badge-FAILED { background: #8f3232; color: #ffffff; }
+    .badge-SKIPPED { background: #d99a1e; color: #2b1d00; }
+    .badge-STOPPED { background: #6b7685; color: #ffffff; }
+    .badge-neutral { background: var(--muted-bg); color: var(--muted); border: 1px solid var(--border); }
+
+    /* Audit Log Table */
+    .log-card { display: flex; flex-direction: column; flex: 1; min-height: 360px; padding: 14px 16px; gap: 10px; }
+    .table-wrap { flex: 1; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); min-height: 260px; max-height: 490px; }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    thead th {
+      position: sticky; top: 0; z-index: 1; background: #f4f4f5; color: var(--fg); font-weight: 700;
+      text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); white-space: nowrap;
+      font-size: 11.5px; letter-spacing: 0.02em;
+    }
+    tbody td { padding: 7px 10px; border-bottom: 1px solid #f0f0f2; white-space: nowrap; max-width: 320px; overflow: hidden; text-overflow: ellipsis; vertical-align: middle; }
+    tbody tr { cursor: pointer; }
+    tbody tr:hover td { filter: brightness(0.97); }
+    tr.st-OK td { background: #eef6e7; color: #1c2430; }
+    tr.st-FAILED td { background: #f6e6e6; color: #8f3232; }
+    tr.st-SKIPPED td { background: #fdf4de; color: #7a4a00; }
+    tr.st-STOPPED td { background: #eceff3; color: #4a5668; }
+    tr.st-NONE td { background: #ffffff; color: #1c2430; }
+
+    /* Storage info list */
+    .kv-grid { display: grid; grid-template-columns: 165px 1fr; gap: 8px 14px; font-size: 12.5px; align-items: baseline; }
+    .kv-key { color: var(--muted); font-weight: 600; }
+    .kv-val { font-family: var(--mono); font-size: 12px; word-break: break-all; }
+
+    /* Modals */
+    .backdrop {
+      position: fixed; inset: 0; background: rgba(9, 9, 11, 0.45); display: none;
+      align-items: center; justify-content: center; z-index: 50; padding: 16px;
+    }
+    .backdrop.open { display: flex; }
+    .modal {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+      width: min(560px, 95vw); max-height: 85vh; display: flex; flex-direction: column;
+      box-shadow: var(--shadow-lg); overflow: hidden;
+    }
+    .modal-head { padding: 15px 18px 10px; border-bottom: 1px solid var(--border); }
+    .modal-head h3 { margin: 0; font-size: 15px; font-weight: 700; }
+    .modal-body { padding: 14px 18px; overflow-y: auto; font-size: 13px; color: var(--fg); white-space: pre-wrap; }
+    .modal-foot { padding: 12px 18px; border-top: 1px solid var(--border); display: flex; justify-content: flex-end; gap: 8px; background: var(--bg); }
+    .detail-grid { display: grid; grid-template-columns: 130px 1fr; gap: 8px 12px; font-size: 12.5px; }
+    .detail-k { color: var(--muted); font-weight: 600; }
+    .detail-v { word-break: break-word; font-family: var(--mono); font-size: 12px; }
+
+    /* Toasts */
+    #toast-wrap { position: fixed; right: 18px; bottom: 18px; display: flex; flex-direction: column; gap: 8px; z-index: 60; }
+    .toast {
+      background: var(--primary); color: var(--primary-fg); padding: 10px 14px; border-radius: 8px;
+      font-size: 12.5px; font-weight: 500; box-shadow: var(--shadow-lg); max-width: 380px;
+    }
+    .toast.err { background: var(--danger); }
+    .toast.ok { background: #14532d; }
+
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+<div class="app">
+  <!-- Collapsible Sidebar -->
+  <aside class="sidebar" id="sidebar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+          <path d="m9 12 2 2 4-4"/>
+        </svg>
+      </div>
+      <div class="brand-meta">
+        <div class="brand-title">File Transfer</div>
+        <div class="brand-sub">Encrypted Scheduler</div>
+      </div>
+    </div>
+
+    <nav class="nav" role="tablist">
+      <button class="nav-item active" data-tab="transfer" role="tab">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3 4 7l4 4"/><path d="M4 7h16"/><path d="m16 21 4-4-4-4"/><path d="M20 17H4"/></svg>
+        <span class="nav-label">Transfer</span>
+      </button>
+      <button class="nav-item" data-tab="restore" role="tab">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3 2"/></svg>
+        <span class="nav-label">Restore</span>
+      </button>
+      <button class="nav-item" data-tab="audit" role="tab">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M8 13h8"/><path d="M8 17h8"/><path d="M8 9h2"/></svg>
+        <span class="nav-label">Audit Log</span>
+      </button>
+      <button class="nav-item" data-tab="settings" role="tab">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.09a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.09a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.09a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        <span class="nav-label">Settings</span>
+      </button>
+    </nav>
+
+    <div class="sidebar-foot">
+      <div class="sidebar-ver">
+        <span>Core build</span>
+        <span class="ver-pill" id="app-version-pill">v1.4.5</span>
+      </div>
+      <button class="nav-item" id="btn-collapse" title="Collapse sidebar">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18"/></svg>
+        <span class="nav-label">Collapse</span>
+      </button>
+    </div>
+  </aside>
+
+  <!-- Main area -->
+  <div class="main">
+    <header class="topbar">
+      <div>
+        <h1 id="header-title">Transfer</h1>
+        <p id="header-subtitle">Copy or move files securely with AES-256 7z protection and scheduled runs.</p>
+      </div>
+      <div class="row">
+        <span class="badge badge-neutral" id="dpapi-pill">Shadcn Preview</span>
+      </div>
+    </header>
+
+    <div class="content">
+      <div id="warn-banner" class="banner warn hidden">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>
+        <span id="warn-text"></span>
+      </div>
+
+      <!-- TAB 1: TRANSFER -->
+      <section class="panel active" id="panel-transfer">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">Folders &amp; Method</h2>
+              <p class="card-desc">Choose the source and destination folders for this transfer.</p>
+            </div>
+          </div>
+          <div class="grid-2" style="margin-bottom:12px;">
+            <div class="field">
+              <label class="label" for="src">Source folder</label>
+              <div class="input-group">
+                <input id="src" type="text" class="mono" placeholder="C:\path\to\source" />
+                <button class="btn" id="btn-pick-src">Browse</button>
+              </div>
+            </div>
+            <div class="field">
+              <label class="label" for="dst">Destination folder</label>
+              <div class="input-group">
+                <input id="dst" type="text" class="mono" placeholder="C:\path\to\destination" />
+                <button class="btn" id="btn-pick-dst">Browse</button>
+              </div>
+            </div>
+          </div>
+          <div class="grid-2">
+            <div class="field">
+              <span class="label">Method</span>
+              <div class="seg" role="group" aria-label="Transfer method">
+                <button type="button" id="mode-copy" class="active">Copy (keep originals)</button>
+                <button type="button" id="mode-move">Move (remove after verify)</button>
+              </div>
+            </div>
+            <div class="field">
+              <label class="label" for="conflict">If a file already exists (plain mode)</label>
+              <select id="conflict"></select>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">Protection (7z AES-256)</h2>
+              <p class="card-desc">Compresses, encrypts file contents and names, and verifies SHA-256 before deleting originals in Move mode.</p>
+            </div>
+            <label class="switch-row">
+              <span class="label" style="font-weight:600;">Compress &amp; encrypt</span>
+              <span class="switch">
+                <input type="checkbox" id="protect" checked />
+                <span class="switch-track"></span>
+              </span>
+            </label>
+          </div>
+
+          <div id="protect-body">
+            <div class="grid-3">
+              <div class="field">
+                <label class="label" for="level">Compression level</label>
+                <select id="level"></select>
+              </div>
+              <div class="field">
+                <label class="label" for="encrypted-files">Encrypted archives (.7z / .zip / .rar)</label>
+                <select id="encrypted-files"></select>
+              </div>
+              <div class="field">
+                <label class="label" for="pw-mode">Password source</label>
+                <select id="pw-mode"></select>
+              </div>
+            </div>
+
+            <div class="divider"></div>
+
+            <div id="pw-default-box" class="banner info hidden">
+              <span id="pw-default-status" style="flex:1;"></span>
+              <button class="btn btn-sm" id="btn-goto-settings" type="button">Open Settings</button>
+            </div>
+
+            <div id="pw-custom-box">
+              <div class="grid-2">
+                <div class="field">
+                  <label class="label" for="pw-custom">Archive password</label>
+                  <div class="pw-wrap">
+                    <input id="pw-custom" type="password" placeholder="Minimum 12 characters" />
+                    <button class="eye-btn" type="button" data-target="pw-custom" title="Show/Hide"></button>
+                  </div>
+                </div>
+                <div class="field">
+                  <label class="label" for="pw-confirm">Confirm password</label>
+                  <div class="pw-wrap">
+                    <input id="pw-confirm" type="password" placeholder="Re-enter password" />
+                    <button class="eye-btn" type="button" data-target="pw-confirm" title="Show/Hide"></button>
+                  </div>
+                </div>
+              </div>
+              <div id="pw-strength" class="hint" style="margin-top:6px;"></div>
+            </div>
+            <div class="hint" style="margin-top:8px;">No password recovery: if lost, the encrypted .7z archive cannot be opened.</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">Schedule</h2>
+              <p class="card-desc">Scheduled jobs run automatically while this program remains open.</p>
+            </div>
+          </div>
+          <div class="sched-grid">
+            <div class="field">
+              <label class="label" for="sched-date">Date</label>
+              <input id="sched-date" type="date" />
+            </div>
+            <div class="field">
+              <label class="label" for="sched-hour">Hour (1–12)</label>
+              <input id="sched-hour" type="number" min="1" max="12" />
+            </div>
+            <div class="field">
+              <label class="label" for="sched-min">Minute</label>
+              <input id="sched-min" type="number" min="0" max="59" />
+            </div>
+            <div class="field">
+              <label class="label" for="sched-ampm">AM / PM</label>
+              <select id="sched-ampm">
+                <option value="AM">AM</option>
+                <option value="PM">PM</option>
+              </select>
+            </div>
+            <div class="field">
+              <label class="label" for="sched-repeat">Repeat</label>
+              <select id="sched-repeat"></select>
+            </div>
+          </div>
+          <div class="row" style="margin-top:12px;">
+            <button class="btn" id="btn-schedule" type="button">Schedule Transfer</button>
+            <button class="btn btn-danger" id="btn-cancel-sched" type="button">Cancel Schedule</button>
+            <div id="sched-banner" class="banner" style="flex:1; min-width:240px; padding:7px 11px;">
+              <span id="sched-banner-text">No transfer scheduled.</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="row" style="margin-bottom:10px;">
+            <button class="btn btn-primary" id="btn-run" type="button">Run Now</button>
+            <button class="btn btn-danger" id="btn-stop" type="button" disabled>Stop</button>
+            <span id="status-text" class="hint" style="font-size:12.5px; color:var(--fg);">Ready.</span>
+            <span class="spacer"></span>
+            <span id="progress-pct" class="hint mono">0%</span>
+          </div>
+          <div class="progress-track">
+            <div class="progress-fill" id="progress-bar"></div>
+          </div>
+          <div class="row" style="margin-top:6px; justify-content:space-between;">
+            <span id="progress-label" class="hint mono"></span>
+            <span id="last-run-line" class="hint"></span>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 2: RESTORE -->
+      <section class="panel" id="panel-restore">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">Restore Encrypted Archive (.7z)</h2>
+              <p class="card-desc">Test-decrypts before extracting so a wrong password leaves zero partial files in your output folder.</p>
+            </div>
+          </div>
+
+          <div class="field" style="margin-bottom:12px;">
+            <label class="label" for="res-arc">Encrypted .7z archive</label>
+            <div class="input-group">
+              <input id="res-arc" type="text" class="mono" placeholder="C:\path\to\Transfer_YYYYMMDD_HHMMSS.7z" />
+              <button class="btn" id="btn-pick-arc">Browse</button>
+            </div>
+          </div>
+
+          <div class="field" style="margin-bottom:12px;">
+            <label class="label" for="res-out">Extract to folder</label>
+            <div class="input-group">
+              <input id="res-out" type="text" class="mono" placeholder="C:\path\to\restore\folder" />
+              <button class="btn" id="btn-pick-out">Browse</button>
+            </div>
+          </div>
+
+          <div class="field" style="margin-bottom:8px;">
+            <label class="switch-row">
+              <input type="checkbox" id="res-use-def" style="width:15px; height:15px;" />
+              <span class="label">Use saved default password (from Settings)</span>
+            </label>
+          </div>
+
+          <div class="field" id="res-pw-row" style="max-width:420px; margin-bottom:14px;">
+            <label class="label" for="res-pw">Archive password</label>
+            <div class="pw-wrap">
+              <input id="res-pw" type="password" placeholder="Enter archive password" />
+              <button class="eye-btn" type="button" data-target="res-pw" title="Show/Hide"></button>
+            </div>
+          </div>
+
+          <div class="row" style="margin-bottom:10px;">
+            <button class="btn btn-primary" id="btn-restore" type="button">Restore &amp; Verify</button>
+            <span id="res-status" class="hint" style="font-size:12.5px; color:var(--fg);">Ready to restore.</span>
+            <span class="spacer"></span>
+            <span id="res-prog-pct" class="hint mono">0%</span>
+          </div>
+          <div class="progress-track">
+            <div class="progress-fill" id="res-prog-bar"></div>
+          </div>
+          <div id="res-prog-label" class="hint mono" style="margin-top:6px;"></div>
+        </div>
+      </section>
+
+      <!-- TAB 3: AUDIT LOG -->
+      <section class="panel" id="panel-audit">
+        <div id="log-summary" class="banner">
+          <span class="badge badge-neutral" id="log-summary-badge">INFO</span>
+          <div style="min-width:0; flex:1;">
+            <div id="log-summary-text" style="font-weight:600;">No transfers recorded yet.</div>
+            <div id="log-summary-details" class="hint" style="color:inherit; opacity:0.85;"></div>
+          </div>
+        </div>
+
+        <div class="card log-card">
+          <div class="row">
+            <select id="log-week" style="width:230px;"></select>
+            <select id="log-show" style="width:155px;">
+              <option>All activity</option>
+              <option>Run summaries</option>
+              <option>File details</option>
+              <option>Problems only</option>
+            </select>
+            <input id="log-search" type="text" placeholder="Search user, file, status, Run #..." style="width:240px;" />
+            <button class="btn btn-sm" id="btn-log-clear" type="button">Clear</button>
+            <span class="spacer"></span>
+            <span id="log-count" class="hint"></span>
+          </div>
+
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>User</th>
+                  <th>Computer</th>
+                  <th>When</th>
+                  <th>What Happened</th>
+                  <th>Status</th>
+                  <th>Method</th>
+                  <th>Triggered By</th>
+                  <th>File / Folder</th>
+                  <th>From</th>
+                  <th>To</th>
+                  <th>Size</th>
+                  <th>Details</th>
+                </tr>
+              </thead>
+              <tbody id="log-tbody"></tbody>
+            </table>
+          </div>
+
+          <div class="row">
+            <button class="btn btn-sm" id="btn-log-refresh" type="button">Refresh</button>
+            <button class="btn btn-sm" id="btn-log-html" type="button">HTML Report</button>
+            <button class="btn btn-sm btn-primary" id="btn-log-weekly-xlsx" type="button">Weekly Excel</button>
+            <button class="btn btn-sm" id="btn-log-daily-xlsx" type="button">Daily Excel</button>
+            <button class="btn btn-sm" id="btn-log-csv" type="button">Raw CSV</button>
+            <button class="btn btn-sm" id="btn-log-folder" type="button">Week Folder</button>
+            <span class="spacer"></span>
+            <span class="hint">Double-click any row for full details &amp; Run #</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 4: SETTINGS -->
+      <section class="panel" id="panel-settings">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">Default Protection Password</h2>
+              <p class="card-desc">Saved locally using Windows DPAPI (same user &amp; PC only). Never stored in plain text or logs.</p>
+            </div>
+            <span class="badge badge-neutral" id="set-pw-badge">Not set</span>
+          </div>
+          <p id="set-pw-note" class="hint" style="margin:0 0 12px;"></p>
+
+          <div class="grid-2" style="max-width:680px;">
+            <div class="field">
+              <label class="label" for="set-pw">New default password</label>
+              <div class="pw-wrap">
+                <input id="set-pw" type="password" placeholder="Minimum 12 characters" />
+                <button class="eye-btn" type="button" data-target="set-pw" title="Show/Hide"></button>
+              </div>
+            </div>
+            <div class="field">
+              <label class="label" for="set-pw-confirm">Confirm password</label>
+              <div class="pw-wrap">
+                <input id="set-pw-confirm" type="password" placeholder="Re-enter password" />
+                <button class="eye-btn" type="button" data-target="set-pw-confirm" title="Show/Hide"></button>
+              </div>
+            </div>
+          </div>
+          <div id="set-pw-strength" class="hint" style="margin-top:6px;"></div>
+
+          <div class="row" style="margin-top:14px;">
+            <button class="btn btn-primary" id="btn-save-def-pw" type="button">Save Default Password</button>
+            <button class="btn btn-danger" id="btn-clear-def-pw" type="button">Clear Default Password</button>
+          </div>
+          <div class="hint" style="margin-top:8px;">Changing this later will not break already-scheduled jobs (they snapshot the password when scheduled).</div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">Audit Logs Storage</h2>
+              <p class="card-desc">Daily CSV logs live under <code>raw_csv\</code> beside styled daily and weekly Excel workbooks.</p>
+            </div>
+          </div>
+          <div class="kv-grid">
+            <div class="kv-key">Audit Logs folder</div><div class="kv-val" id="st-root">—</div>
+            <div class="kv-key">Active week folder</div><div class="kv-val" id="st-week">—</div>
+            <div class="kv-key">Active daily log</div><div class="kv-val" id="st-file">—</div>
+            <div class="kv-key">Rotation rule</div><div class="kv-val" id="st-anchor">—</div>
+          </div>
+          <div class="row" style="margin-top:14px;">
+            <button class="btn" id="btn-open-root" type="button">Open Audit Logs Folder</button>
+            <button class="btn" id="btn-open-active-week" type="button">Open Current Week Folder</button>
+          </div>
+        </div>
+      </section>
+    </div>
+  </div>
+</div>
+
+<!-- Confirm Modal -->
+<div class="backdrop" id="confirm-modal" role="dialog" aria-modal="true">
+  <div class="modal">
+    <div class="modal-head"><h3 id="confirm-title">Confirm</h3></div>
+    <div class="modal-body" id="confirm-body"></div>
+    <div class="modal-foot">
+      <button class="btn" id="confirm-cancel" type="button">Cancel</button>
+      <button class="btn btn-primary" id="confirm-ok" type="button">Continue</button>
+    </div>
+  </div>
+</div>
+
+<!-- Row Details Modal -->
+<div class="backdrop" id="detail-modal" role="dialog" aria-modal="true">
+  <div class="modal">
+    <div class="modal-head"><h3 id="detail-title">Audit Entry Details</h3></div>
+    <div class="modal-body"><div class="detail-grid" id="detail-grid"></div></div>
+    <div class="modal-foot">
+      <button class="btn" id="detail-copy" type="button">Copy Details</button>
+      <button class="btn btn-primary" id="detail-close" type="button">Close</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast-wrap"></div>
+
+<script>
+  const EYE_OPEN = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>';
+  const EYE_OFF = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"/><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"/><path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61"/><line x1="2" x2="22" y1="2" y2="22"/></svg>';
+
+  const TAB_META = {
+    transfer: { title: "Transfer", sub: "Copy or move files securely with AES-256 7z protection and scheduled runs." },
+    restore: { title: "Restore", sub: "Decrypt, extract, and verify password-protected .7z archives safely." },
+    audit: { title: "Audit Log", sub: "Weekly & daily activity trail with User/Computer tracking and Excel exports." },
+    settings: { title: "Settings", sub: "Manage your default DPAPI password and view Audit Logs storage paths." },
+  };
+
+  let state = {
+    mode: "copy",
+    minPwLen: 12,
+    hasDefaultPw: false,
+    dpapi: false,
+    running: false,
+    restoring: false,
+    logFields: [],
+    lastLogRows: [],
+    activeDetailRow: null,
+    activeWeek: "",
+    initialized: false,
+  };
+
+  const $ = (id) => document.getElementById(id);
+  const esc = (v) => String(v ?? "—").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;").replace(/'/g,"&#39;");
+
+  function toast(msg, kind = "") {
+    const el = document.createElement("div");
+    el.className = "toast" + (kind ? " " + kind : "");
+    el.textContent = msg;
+    $("toast-wrap").appendChild(el);
+    setTimeout(() => { el.remove(); }, 3800);
+  }
+
+  function showConfirm(title, body, okLabel = "Continue") {
+    return new Promise((resolve) => {
+      $("confirm-title").textContent = title;
+      $("confirm-body").textContent = body;
+      $("confirm-ok").textContent = okLabel;
+      $("confirm-modal").classList.add("open");
+      const done = (val) => {
+        $("confirm-modal").classList.remove("open");
+        $("confirm-ok").onclick = null;
+        $("confirm-cancel").onclick = null;
+        resolve(val);
+      };
+      $("confirm-ok").onclick = () => done(true);
+      $("confirm-cancel").onclick = () => done(false);
+    });
+  }
+
+  function pwStrengthInfo(pw) {
+    const min = state.minPwLen || 12;
+    if (!pw) return { text: `Enter a password (minimum ${min} characters).`, cls: "hint" };
+    if (pw.length < min) {
+      const need = min - pw.length;
+      return { text: `Too short — add ${need} more character${need === 1 ? "" : "s"} (minimum ${min}).`, cls: "hint err" };
+    }
+    let classes = 0;
+    if (/[a-z]/.test(pw)) classes++;
+    if (/[A-Z]/.test(pw)) classes++;
+    if (/\d/.test(pw)) classes++;
+    if (/[^A-Za-z0-9]/.test(pw)) classes++;
+    const score = classes + (pw.length >= 16 ? 1 : 0);
+    if (score <= 2) return { text: "Strength: Fair — mix uppercase, numbers, or symbols for stronger protection.", cls: "hint warn" };
+    if (score === 3) return { text: "Strength: Good.", cls: "hint ok" };
+    return { text: "Strength: Strong.", cls: "hint ok" };
+  }
+
+  function switchTab(tab) {
+    document.querySelectorAll(".nav-item[data-tab]").forEach((b) => {
+      b.classList.toggle("active", b.dataset.tab === tab);
+    });
+    ["transfer", "restore", "audit", "settings"].forEach((t) => {
+      $("panel-" + t).classList.toggle("active", t === tab);
+    });
+    $("header-title").textContent = TAB_META[tab].title;
+    $("header-subtitle").textContent = TAB_META[tab].sub;
+    if (tab === "audit") refreshLog();
+  }
+
+  function setMode(m) {
+    state.mode = m === "move" ? "move" : "copy";
+    $("mode-copy").classList.toggle("active", state.mode === "copy");
+    $("mode-move").classList.toggle("active", state.mode === "move");
+  }
+
+  function syncProtectionUI() {
+    const on = $("protect").checked;
+    $("level").disabled = !on;
+    $("encrypted-files").disabled = !on;
+    $("pw-mode").disabled = !on;
+    $("protect-body").style.opacity = on ? "1" : "0.52";
+    const useDef = $("pw-mode").value === "default";
+    $("pw-default-box").classList.toggle("hidden", !on || !useDef);
+    $("pw-custom-box").classList.toggle("hidden", !on || useDef);
+    $("pw-default-status").textContent = state.hasDefaultPw
+      ? "Using saved default Protection password (encrypted with Windows DPAPI)."
+      : "No default password saved yet — set one in Settings first.";
+    $("pw-default-box").className = "banner " + (state.hasDefaultPw ? "info" : "warn") + ((!on || !useDef) ? " hidden" : "");
+  }
+
+  function syncDefaultPasswordUI() {
+    $("set-pw-badge").textContent = state.hasDefaultPw ? "Saved" : "Not set";
+    $("set-pw-badge").className = "badge " + (state.hasDefaultPw ? "badge-OK" : "badge-neutral");
+    $("set-pw-note").textContent = state.dpapi
+      ? "Stored with Windows DPAPI (CurrentUser). Only this Windows account on this PC can unlock it."
+      : "Windows DPAPI unavailable — saved in memory for this session only.";
+    $("res-use-def").disabled = !state.hasDefaultPw;
+    if (!state.hasDefaultPw) $("res-use-def").checked = false;
+    $("res-pw-row").classList.toggle("hidden", $("res-use-def").checked);
+    syncProtectionUI();
+  }
+
+  function renderSchedule(info) {
+    $("sched-banner-text").textContent = info.text || "No transfer scheduled.";
+    $("sched-banner").className = "banner " + (info.tone === "danger" ? "danger" : info.tone === "info" ? "info" : "");
+    $("btn-cancel-sched").disabled = !info.active;
+  }
+
+  function renderStorage(s) {
+    if (!s) return;
+    $("st-root").textContent = s.audit_logs_dir || "—";
+    $("st-week").textContent = s.current_week_dir || "—";
+    $("st-file").textContent = s.active_file_text || "—";
+    $("st-anchor").textContent = s.anchor_text || "—";
+  }
+
+  function updateWeekOptions(weeks, preserve) {
+    const sel = $("log-week");
+    const prev = preserve ? sel.value : "";
+    sel.innerHTML = weeks.map((w) => `<option value="${esc(w)}">${esc(w)}</option>`).join("");
+    if (prev && weeks.includes(prev)) sel.value = prev;
+    else if (state.activeWeek && weeks.includes(state.activeWeek)) sel.value = state.activeWeek;
+  }
+
+  function collectPayload() {
+    return {
+      source: $("src").value,
+      destination: $("dst").value,
+      mode: state.mode,
+      conflict: $("conflict").value,
+      protect: $("protect").checked,
+      level: $("level").value,
+      encrypted_files: $("encrypted-files").value,
+      password_mode: $("pw-mode").value,
+      password: $("pw-custom").value,
+      confirm: $("pw-confirm").value,
+      date: $("sched-date").value,
+      hour: $("sched-hour").value,
+      minute: $("sched-min").value,
+      ampm: $("sched-ampm").value,
+      repeat: $("sched-repeat").value,
+    };
+  }
+
+  async function confirmNestedAndMove(payload, forSchedule) {
+    const check = await pywebview.api.validate_before_confirm(payload, forSchedule);
+    if (!check.ok) {
+      toast(check.error, "err");
+      $("status-text").textContent = check.error;
+      return false;
+    }
+    if (check.protect && check.nested_count > 0) {
+      const preview = check.nested.map((n) => "  • " + n).join("\n") +
+        (check.nested_count > 5 ? `\n  …and ${check.nested_count - 5} more` : "");
+      const okNested = await showConfirm(
+        "Existing Encrypted Archive(s) Detected",
+        `The source folder contains ${check.nested_count} existing encrypted archive${check.nested_count === 1 ? "" : "s"} (.7z/.zip/.rar):\n\n${preview}\n\nThey will be bundled inside the new encrypted archive and keep their original password(s).\n\nTip: To skip them and leave them in the source folder, cancel and set "Encrypted archives" to Exclude.`,
+        forSchedule ? "Schedule Anyway" : "Continue"
+      );
+      if (!okNested) return false;
+    }
+    if (check.mode === "move") {
+      const msg = check.protect
+        ? "Move will REMOVE originals from the source folder AFTER the encrypted archive is created and verified.\n\nContinue?"
+        : "Move will REMOVE the transferred files from the source folder.\n\nContinue?";
+      const okMove = await showConfirm("Confirm Move", msg, forSchedule ? "Schedule Move" : "Start Move");
+      if (!okMove) return false;
+    }
+    return true;
+  }
+
+  async function refreshLog() {
+    const week = $("log-week").value || state.activeWeek;
+    const mode = $("log-show").value;
+    const q = $("log-search").value;
+    const data = await pywebview.api.get_log_rows(week, mode, q);
+    state.activeWeek = data.active_week;
+    state.lastLogRows = data.rows || [];
+    updateWeekOptions(data.weeks || [], true);
+
+    const sum = data.summary || {};
+    $("log-summary-text").textContent = sum.text || "No transfers recorded.";
+    $("log-summary-details").textContent = sum.details || "";
+    const st = sum.status || "INFO";
+    $("log-summary-badge").textContent = st;
+    $("log-summary-badge").className = "badge " + (["OK","FAILED","SKIPPED","STOPPED"].includes(st) ? "badge-" + st : "badge-neutral");
+    $("log-summary").className = "banner " + (st === "OK" ? "ok" : st === "FAILED" ? "danger" : st === "SKIPPED" ? "warn" : "");
+
+    const extra = data.matched > 2000 ? " (newest 2,000 shown)" : "";
+    $("log-count").textContent = `Showing ${data.shown} of ${data.total} entries${extra}`;
+
+    $("log-tbody").innerHTML = state.lastLogRows.map((r, i) => {
+      const s = (r["Status"] || "—").trim();
+      const rowCls = ["OK","FAILED","SKIPPED","STOPPED"].includes(s) ? `st-${s}` : "st-NONE";
+      const statusCell = ["OK","FAILED","SKIPPED","STOPPED"].includes(s)
+        ? `<span class="badge badge-${s}">${esc(s)}</span>`
+        : "—";
+      const when = `${r["Date"] || "—"}  ${r["Time"] || ""}`.trim();
+      return `<tr class="${rowCls}" data-idx="${i}" tabindex="0">
+        <td>${esc(r["User"])}</td>
+        <td>${esc(r["Computer"])}</td>
+        <td class="mono">${esc(when)}</td>
+        <td>${esc(r["What Happened"])}</td>
+        <td>${statusCell}</td>
+        <td>${esc(r["Method"])}</td>
+        <td>${esc(r["Triggered By"])}</td>
+        <td class="mono" title="${esc(r["File / Folder"])}">${esc(r["File / Folder"])}</td>
+        <td class="mono" title="${esc(r["From"])}">${esc(r["From"])}</td>
+        <td class="mono" title="${esc(r["To"])}">${esc(r["To"])}</td>
+        <td class="mono">${esc(r["Size"])}</td>
+        <td title="${esc(r["Details"])}">${esc(r["Details"])}</td>
+      </tr>`;
+    }).join("");
+  }
+
+  function openDetail(idx) {
+    const r = state.lastLogRows[idx];
+    if (!r) return;
+    state.activeDetailRow = r;
+    const fields = state.logFields.length ? state.logFields : Object.keys(r);
+    $("detail-title").textContent = `${r["What Happened"] || "Entry"}  (${r["Run #"] || "—"})`;
+    $("detail-grid").innerHTML = fields.map((f) =>
+      `<div class="detail-k">${esc(f)}</div><div class="detail-v">${esc(r[f] || "—")}</div>`
+    ).join("");
+    $("detail-modal").classList.add("open");
+  }
+
+  window.__onEvent = ({ type, data }) => {
+    if (type === "transfer_start") {
+      state.running = true;
+      $("btn-run").disabled = true;
+      $("btn-stop").disabled = false;
+      $("progress-bar").style.width = "0%";
+      $("progress-pct").textContent = "0%";
+      $("status-text").textContent = `Running (${data.trigger})...`;
+    } else if (type === "transfer_progress") {
+      const pct = data.total > 0 ? Math.round((data.done / data.total) * 100) : 0;
+      $("progress-bar").style.width = pct + "%";
+      $("progress-pct").textContent = pct + "%";
+      $("progress-label").textContent = data.name || "";
+    } else if (type === "transfer_done") {
+      state.running = false;
+      $("btn-run").disabled = false;
+      $("btn-stop").disabled = true;
+      $("progress-bar").style.width = "100%";
+      $("progress-pct").textContent = "100%";
+      $("progress-label").textContent = "";
+      $("status-text").textContent = `${data.status} — ${data.summary}`;
+      $("last-run-line").textContent = data.line || "";
+      toast(`${data.status}: ${data.summary}`, data.status === "OK" ? "ok" : data.status === "FAILED" ? "err" : "");
+      if ($("panel-audit").classList.contains("active")) refreshLog();
+    } else if (type === "restore_progress") {
+      const pct = data.total > 0 ? Math.round((data.done / data.total) * 100) : 0;
+      $("res-prog-bar").style.width = pct + "%";
+      $("res-prog-pct").textContent = pct + "%";
+      $("res-prog-label").textContent = data.name || "";
+    } else if (type === "restore_done") {
+      state.restoring = false;
+      $("btn-restore").disabled = false;
+      $("res-prog-bar").style.width = "100%";
+      $("res-prog-pct").textContent = "100%";
+      $("res-prog-label").textContent = "";
+      $("res-status").textContent = `${data.status} — ${data.summary}`;
+      toast(`Restore ${data.status}: ${data.summary}`, data.status === "OK" ? "ok" : "err");
+      if ($("panel-audit").classList.contains("active")) refreshLog();
+    } else if (type === "schedule_update") {
+      renderSchedule(data);
+    } else if (type === "week_rolled") {
+      renderStorage(data.storage);
+      updateWeekOptions(data.weeks || [], true);
+    } else if (type === "warn") {
+      $("warn-banner").classList.toggle("hidden", !data);
+      $("warn-text").textContent = data || "";
+    } else if (type === "status") {
+      $("status-text").textContent = data || "";
+    }
+  };
+
+  function bindEvents() {
+    document.querySelectorAll(".nav-item[data-tab]").forEach((btn) => {
+      btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+    });
+    $("btn-collapse").addEventListener("click", () => {
+      $("sidebar").classList.toggle("collapsed");
+    });
+    $("btn-goto-settings").addEventListener("click", () => switchTab("settings"));
+
+    // Eye toggles
+    document.querySelectorAll(".eye-btn").forEach((btn) => {
+      btn.innerHTML = EYE_OPEN;
+      btn.addEventListener("click", () => {
+        const inp = $(btn.dataset.target);
+        const show = inp.type === "password";
+        inp.type = show ? "text" : "password";
+        btn.innerHTML = show ? EYE_OFF : EYE_OPEN;
+      });
+    });
+
+    // Folder & file pickers
+    $("btn-pick-src").addEventListener("click", async () => {
+      const p = await pywebview.api.pick_folder($("src").value);
+      if (p) $("src").value = p;
+    });
+    $("btn-pick-dst").addEventListener("click", async () => {
+      const p = await pywebview.api.pick_folder($("dst").value);
+      if (p) $("dst").value = p;
+    });
+    $("btn-pick-arc").addEventListener("click", async () => {
+      const p = await pywebview.api.pick_archive($("res-arc").value);
+      if (p) $("res-arc").value = p;
+    });
+    $("btn-pick-out").addEventListener("click", async () => {
+      const p = await pywebview.api.pick_folder($("res-out").value);
+      if (p) $("res-out").value = p;
+    });
+
+    $("mode-copy").addEventListener("click", () => setMode("copy"));
+    $("mode-move").addEventListener("click", () => setMode("move"));
+    $("protect").addEventListener("change", syncProtectionUI);
+    $("pw-mode").addEventListener("change", syncProtectionUI);
+
+    $("pw-custom").addEventListener("input", () => {
+      const s = pwStrengthInfo($("pw-custom").value);
+      $("pw-strength").className = s.cls;
+      $("pw-strength").textContent = s.text;
+    });
+    $("set-pw").addEventListener("input", () => {
+      const s = pwStrengthInfo($("set-pw").value);
+      $("set-pw-strength").className = s.cls;
+      $("set-pw-strength").textContent = s.text;
+    });
+
+    $("btn-run").addEventListener("click", async () => {
+      const payload = collectPayload();
+      if (!(await confirmNestedAndMove(payload, false))) return;
+      const res = await pywebview.api.run_now(payload);
+      if (!res.ok) toast(res.error, "err");
+    });
+    $("btn-stop").addEventListener("click", () => pywebview.api.stop_run());
+
+    $("btn-schedule").addEventListener("click", async () => {
+      const payload = collectPayload();
+      if (!(await confirmNestedAndMove(payload, true))) return;
+      const res = await pywebview.api.schedule_transfer(payload);
+      if (!res.ok) { toast(res.error, "err"); return; }
+      renderSchedule(res.schedule);
+      toast("Transfer scheduled.", "ok");
+    });
+    $("btn-cancel-sched").addEventListener("click", async () => {
+      const res = await pywebview.api.cancel_schedule();
+      if (!res.ok) { toast(res.error, "err"); return; }
+      renderSchedule(res.schedule);
+      toast("Schedule cancelled.");
+    });
+
+    // Restore
+    $("res-use-def").addEventListener("change", () => {
+      $("res-pw-row").classList.toggle("hidden", $("res-use-def").checked);
+    });
+    $("btn-restore").addEventListener("click", async () => {
+      $("btn-restore").disabled = true;
+      $("res-status").textContent = "Verifying archive...";
+      const res = await pywebview.api.start_restore({
+        archive: $("res-arc").value,
+        output_dir: $("res-out").value,
+        use_default: $("res-use-def").checked,
+        password: $("res-pw").value,
+      });
+      if (!res.ok) {
+        $("btn-restore").disabled = false;
+        $("res-status").textContent = res.error;
+        toast(res.error, "err");
+      }
+    });
+
+    // Audit Log
+    $("log-week").addEventListener("change", refreshLog);
+    $("log-show").addEventListener("change", refreshLog);
+    $("log-search").addEventListener("input", refreshLog);
+    $("btn-log-clear").addEventListener("click", () => { $("log-search").value = ""; refreshLog(); });
+    $("btn-log-refresh").addEventListener("click", refreshLog);
+    $("btn-log-html").addEventListener("click", async () => {
+      const res = await pywebview.api.export_report($("log-week").value);
+      if (!res.ok) toast(res.error, "err");
+    });
+    $("btn-log-weekly-xlsx").addEventListener("click", async () => {
+      const res = await pywebview.api.export_excel($("log-week").value, "weekly");
+      if (!res.ok) toast(res.error, "err");
+    });
+    $("btn-log-daily-xlsx").addEventListener("click", async () => {
+      const res = await pywebview.api.export_excel($("log-week").value, "daily");
+      if (!res.ok) toast(res.error, "err");
+    });
+    $("btn-log-csv").addEventListener("click", async () => {
+      const res = await pywebview.api.open_target("csv", $("log-week").value);
+      if (!res.ok) toast(res.error, "err");
+    });
+    $("btn-log-folder").addEventListener("click", async () => {
+      const res = await pywebview.api.open_target("week_dir", $("log-week").value);
+      if (!res.ok) toast(res.error, "err");
+    });
+    $("log-tbody").addEventListener("dblclick", (e) => {
+      const tr = e.target.closest("tr[data-idx]");
+      if (tr) openDetail(Number(tr.dataset.idx));
+    });
+    $("log-tbody").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        const tr = e.target.closest("tr[data-idx]");
+        if (tr) openDetail(Number(tr.dataset.idx));
+      }
+    });
+    $("detail-close").addEventListener("click", () => $("detail-modal").classList.remove("open"));
+    $("detail-copy").addEventListener("click", async () => {
+      if (!state.activeDetailRow) return;
+      const txt = Object.entries(state.activeDetailRow).map(([k, v]) => `${k}: ${v}`).join("\n");
+      try { await navigator.clipboard.writeText(txt); toast("Copied to clipboard.", "ok"); }
+      catch { toast("Clipboard copy failed.", "err"); }
+    });
+
+    // Settings
+    $("btn-save-def-pw").addEventListener("click", async () => {
+      const res = await pywebview.api.save_default_password($("set-pw").value, $("set-pw-confirm").value);
+      if (!res.ok) { toast(res.error, "err"); return; }
+      $("set-pw").value = "";
+      $("set-pw-confirm").value = "";
+      $("set-pw-strength").textContent = "";
+      state.hasDefaultPw = true;
+      syncDefaultPasswordUI();
+      toast("Default password saved.", "ok");
+    });
+    $("btn-clear-def-pw").addEventListener("click", async () => {
+      const ok = await showConfirm("Clear Default Password", "Remove the saved default Protection password from Settings?", "Clear");
+      if (!ok) return;
+      await pywebview.api.clear_default_password();
+      state.hasDefaultPw = false;
+      syncDefaultPasswordUI();
+      toast("Default password cleared.");
+    });
+    $("btn-open-root").addEventListener("click", async () => {
+      const res = await pywebview.api.open_target("root_dir");
+      if (!res.ok) toast(res.error, "err");
+    });
+    $("btn-open-active-week").addEventListener("click", async () => {
+      const res = await pywebview.api.open_target("active_week_dir");
+      if (!res.ok) toast(res.error, "err");
+    });
+  }
+
+  async function init() {
+    if (state.initialized) return;
+    state.initialized = true;
+    bindEvents();
+
+    const st = await pywebview.api.get_initial_state();
+    state.minPwLen = st.min_password_len || 12;
+    state.hasDefaultPw = !!st.has_default_password;
+    state.dpapi = !!st.dpapi_available;
+    state.logFields = st.choices.log_fields || [];
+    state.activeWeek = st.storage.current_week_label || "";
+
+    $("app-version-pill").textContent = "v" + st.version;
+    $("dpapi-pill").textContent = st.has_openpyxl ? `v${st.version} · Excel Ready` : `v${st.version} · openpyxl missing`;
+    document.title = `${st.app_name}  v${st.version}`;
+
+    $("conflict").innerHTML = st.choices.conflicts.map((c) => `<option value="${esc(c)}">${esc(c)}</option>`).join("");
+    $("level").innerHTML = st.choices.levels.map((l) => `<option value="${esc(l)}">${esc(l)}</option>`).join("");
+    $("repeat");
+    $("sched-repeat").innerHTML = st.choices.repeats.map((r) => `<option value="${esc(r)}">${esc(r)}</option>`).join("");
+    $("encrypted-files").innerHTML = st.choices.enc_files.map((o) => `<option value="${esc(o.value)}">${esc(o.label)}</option>`).join("");
+    $("pw-mode").innerHTML = st.choices.pw_modes.map((o) => `<option value="${esc(o.value)}">${esc(o.label)}</option>`).join("");
+
+    const f = st.form || {};
+    $("src").value = f.source || "";
+    $("dst").value = f.destination || "";
+    setMode(f.mode || "copy");
+    $("conflict").value = f.conflict || st.choices.conflicts[0];
+    $("protect").checked = f.protect !== false;
+    $("level").value = f.level || "Normal";
+    $("encrypted-files").value = f.encrypted_files || "include";
+    $("pw-mode").value = f.password_mode || "custom";
+    $("sched-repeat").value = f.repeat || "Once";
+
+    $("sched-date").value = st.default_date;
+    $("sched-hour").value = st.default_hour;
+    $("sched-min").value = st.default_min;
+    $("sched-ampm").value = st.default_ampm;
+    $("status-text").textContent = st.status_text || "Ready.";
+
+    const sInit = pwStrengthInfo("");
+    $("pw-strength").textContent = sInit.text;
+    $("set-pw-strength").textContent = sInit.text;
+
+    renderSchedule(st.schedule);
+    renderStorage(st.storage);
+    updateWeekOptions(st.weeks || [], false);
+    syncDefaultPasswordUI();
+
+    if (!st.has_py7zr) toast("py7zr is not installed — encrypted transfers will be disabled.", "err");
+  }
+
+  window.addEventListener("pywebviewready", init);
+  if (window.pywebview && window.pywebview.api) init();
+</script>
+</body>
+</html>
